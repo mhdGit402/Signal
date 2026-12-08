@@ -98,7 +98,7 @@ func (s *Store) UpsertSignal(ctx context.Context, sig *domain.Signal, events []d
 			upper_band, upper_extreme, lower_band, lower_extreme, config_snapshot, config_hash
 		) VALUES (
 			$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,
-			$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42,$43::jsonb,$44
+			$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42,$43,$44::jsonb,$45
 		)
 		ON CONFLICT (exchange_code, symbol, timeframe, direction, extreme_time, config_hash) DO UPDATE SET
 			entry_sensitivity=EXCLUDED.entry_sensitivity, exit_sensitivity=EXCLUDED.exit_sensitivity,
