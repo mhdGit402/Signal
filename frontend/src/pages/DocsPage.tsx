@@ -86,7 +86,7 @@ export function DocsPage() {
       <SectionTitle
         title="Documentation"
         subtitle="How the HARSI × CT Volume engine detects, confirms, sizes and exits setups."
-        action={<Badge tone="accent" dot>v1.0.0</Badge>}
+        action={<Badge tone="accent" dot>v1.2.0</Badge>}
       />
 
       <div className="grid gap-4 xl:grid-cols-[200px_1fr]">
@@ -300,11 +300,16 @@ netPnl    = grossPnl - fees`}</Formula>
               over WebSocket as they change.
             </p>
             <ul className="list-disc space-y-1 pl-5 text-[13px] text-slate-400">
-              <li>Closed candles drive entries, exits and invalidation.</li>
+              <li>Closed candles drive entries, regular exits and invalidation.</li>
               <li>The forming candle can raise a provisional exit alert, clearly labelled as unconfirmed.</li>
+              <li>
+                With extreme exit sensitivity, the forming candle is previewed with the latest canonical price and an
+                opposite-extreme touch closes the trade once, intrabar.
+              </li>
+              <li>A single authoritative price per exchange+symbol feeds every panel; stale/out-of-order prices are rejected.</li>
               <li>Signals and events are upserted idempotently with a config fingerprint.</li>
               <li>The last 24 hours of signals are included in each stream snapshot.</li>
-              <li>Reconnects are automatic; the UI refetches a full snapshot on reconnect.</li>
+              <li>Reconnects are automatic with backoff; the UI refetches a full snapshot on reconnect.</li>
             </ul>
           </Section>
 
@@ -324,7 +329,10 @@ netPnl    = grossPnl - fees`}</Formula>
               <Endpoint method="PUT" path="/api/v1/algorithm/config" description="update live config" />
               <Endpoint method="GET" path="/api/v1/live/status" description="stream health" />
               <Endpoint method="GET" path="/api/v1/live/snapshots" description="all stream snapshots" />
+              <Endpoint method="GET" path="/api/v1/live/markets" description="canonical latest prices" />
+              <Endpoint method="POST" path="/api/v1/live/refresh" description="one shared refresh cycle" />
               <Endpoint method="GET" path="/api/v1/signals" description="filtered history" />
+              <Endpoint method="GET" path="/api/v1/signals/summary" description="filtered summary" />
               <Endpoint method="GET" path="/api/v1/signals/active" description="open setups" />
               <Endpoint method="GET" path="/api/v1/signals/:id" description="signal + events" />
               <Endpoint method="GET" path="/api/v1/backtests/config" description="preset" />
@@ -339,7 +347,9 @@ netPnl    = grossPnl - fees`}</Formula>
               <code className="text-slate-200">exchange</code>, <code className="text-slate-200">symbol</code> and{' '}
               <code className="text-slate-200">timeframe</code> query filters. Envelopes are typed{' '}
               <code className="text-slate-200">snapshot</code>, <code className="text-slate-200">signal</code>,{' '}
-              <code className="text-slate-200">exit_pending</code> or <code className="text-slate-200">error</code>.
+              <code className="text-slate-200">exit_pending</code>, <code className="text-slate-200">refresh</code> or{' '}
+              <code className="text-slate-200">error</code>. Every message carries a UTC timestamp; the UI converts it to
+              the selected local/UTC display mode.
             </p>
             <Formula>{`{
   "type": "signal",

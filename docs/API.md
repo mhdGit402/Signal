@@ -6,6 +6,7 @@ Base URL: `http://localhost:8080/api/v1` (the UI also proxies `/api/v1` on port 
 - List endpoints return `{ "data": [...], "total": n, "limit": l, "offset": o }`; single resources return `{ "data": {...} }`.
 - Errors return `{ "error": "message" }` with an appropriate HTTP status.
 - The canonical, machine-readable contract is `backend/internal/api/openapi.yaml`, served at `/api/v1/openapi.yaml`. Swagger UI: `/docs`.
+- The latest market price and the last confirmed candle are separate fields. `price` is the authoritative, continuously updated price; `lastClosedCandle` is the confirmed data the strategy uses. Display timestamps are converted to local/UTC only in the client — the API always transports UTC.
 
 ---
 
@@ -18,7 +19,7 @@ curl http://localhost:8080/api/v1/health
 ```json
 {
   "status": "ok",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "database": "up",
   "time": "2026-01-01T00:00:00Z",
   "liveStreams": 18,
@@ -56,7 +57,8 @@ curl -X PUT http://localhost:8080/api/v1/algorithm/config \
     "exchange": "binance",
     "symbol": "BTCUSDT",
     "timeframes": ["1m", "5m", "15m"],
-    "sensitivity": "regular",
+    "entrySensitivity": "regular",
+    "exitSensitivity": "regular",
     "rsiLength": 10,
     "openSmoothing": 5,
     "ctMaLength": 30,
@@ -72,26 +74,33 @@ curl -X PUT http://localhost:8080/api/v1/algorithm/config \
   }'
 ```
 
-Saving reloads the live stream manager; existing signals keep their original config snapshot.
+`entrySensitivity` is `regular` (enter the 20…30 band) or `high` (cross beyond ±30). `exitSensitivity` is independent: `regular` waits for a reverted-colour closed candle, `extreme` closes on the first opposite-extreme touch and also checks the live price intrabar. Saving reloads the live stream manager; existing signals keep their original config snapshot.
 
 ## Live status and snapshots
 
 ```bash
 curl http://localhost:8080/api/v1/live/status
 curl "http://localhost:8080/api/v1/live/snapshots?exchange=binance&timeframe=1m"
+curl http://localhost:8080/api/v1/live/markets
+curl -X POST http://localhost:8080/api/v1/live/refresh
 ```
 
-A snapshot contains price/24h stats, last closed and forming candles, the full indicator state (`harsiOpen`, `harsiClose`, `ctColor`, `priceEma`, …), the current engine state, the active signal (if any), the last 24 hours of signals, and a provisional `exitPending` alert when applicable.
+A snapshot contains the canonical `price`/24h stats, `lastClosedCandle`, `openCandle`, the full indicator state (`harsiOpen`, `harsiClose`, `ctColor`, `priceEma`, …), the current engine state, the active signal (if any), the last 24 hours of signals, `market`/`marketStale`, and a provisional `exitPending` alert when applicable.
+
+`GET /live/markets` returns the authoritative latest-price row per exchange+symbol (price, rolling stats, sequence, connection state, `updateId`). `POST /live/refresh` runs one application-wide refresh cycle: it validates/retrieves prices, recalculates every price-dependent value, updates the engine and persists canonical state before returning `{ report, snapshots, markets, serverTime }`. Concurrent callers share the in-flight cycle, and every stream in `report.streams` carries the same `report.updateId`.
 
 ## Signals
 
 ```bash
-curl "http://localhost:8080/api/v1/signals?exchange=binance&symbol=BTCUSDT&timeframe=1m&direction=SHORT&status=ACTIVE,COMPLETED&limit=25&offset=0"
+curl "http://localhost:8080/api/v1/signals?exchange=binance&symbol=BTCUSDT&timeframe=1m&entrySensitivity=regular&exitSensitivity=extreme&direction=SHORT&status=ACTIVE,COMPLETED&limit=25&offset=0"
+curl "http://localhost:8080/api/v1/signals/summary?exchange=binance&from=2026-01-01T00:00:00Z"
 curl http://localhost:8080/api/v1/signals/active
 curl http://localhost:8080/api/v1/signals/<uuid>
 ```
 
-Filters: `exchange`, `symbol`, `timeframe`, `sensitivity`, `direction`, `status` (comma-separated), `from`, `to`, `limit`, `offset`. `GET /signals/:id` includes the ordered `events` array.
+Filters: `exchange`, `symbol` (validated against the trading-pair registry), `timeframe`, `entrySensitivity`, `exitSensitivity`, `direction`, `status` (comma-separated), `from`, `to`, `limit`, `offset`. The deprecated `sensitivity` alias is still accepted for `entrySensitivity`. All filters are optional and one-sided date bounds are allowed.
+
+`GET /signals/summary` applies **exactly the same predicate** as `/signals` and returns `totalSignals`, `confirmedEntries`, `completed`, `open`, wins/losses/breakeven, win rate, realized PnL, average win/loss/duration, long/short counts, liquidations and total fees. Open setups are excluded from completed-trade metrics. `GET /signals/:id` includes the ordered `events` array.
 
 Important signal fields:
 
@@ -101,6 +110,8 @@ Important signal fields:
   "exchange": "binance",
   "symbol": "BTCUSDT",
   "timeframe": "1m",
+  "entrySensitivity": "regular",
+  "exitSensitivity": "extreme",
   "direction": "SHORT",
   "status": "ACTIVE",
   "state": "WAITING_EXIT_EXTREME",
@@ -129,12 +140,12 @@ curl http://localhost:8080/api/v1/backtests/config
 # Save preset
 curl -X PUT http://localhost:8080/api/v1/backtests/config \
   -H 'Content-Type: application/json' \
-  -d '{"initialCapital":10000,"symbol":"BTCUSDT","exchange":"binance","sensitivity":"regular","timeframe":"5m","startTime":"2026-01-01T00:00","endTime":"2026-01-08T00:00","timezone":"UTC","leverage":3,"feeRate":0.001,"ctMaLength":30,"rsiLength":10,"openSmoothing":5}'
+  -d '{"initialCapital":10000,"symbol":"BTCUSDT","exchange":"binance","entrySensitivity":"regular","exitSensitivity":"regular","capitalMode":"compound","timeframe":"5m","startTime":"2026-01-01T00:00","endTime":"2026-01-08T00:00","timezone":"UTC","leverage":3,"feeRate":0.001,"ctMaLength":30,"rsiLength":10,"openSmoothing":5}'
 
 # Queue a run
 curl -X POST http://localhost:8080/api/v1/backtests \
   -H 'Content-Type: application/json' \
-  -d '{"initialCapital":10000,"symbol":"BTCUSDT","exchange":"binance","sensitivity":"regular","timeframe":"5m","startTime":"2026-01-01T00:00","endTime":"2026-01-08T00:00","timezone":"UTC","leverage":3,"feeRate":0.001,"ctMaLength":30,"rsiLength":10,"openSmoothing":5}'
+  -d '{"initialCapital":10000,"symbol":"BTCUSDT","exchange":"binance","entrySensitivity":"regular","exitSensitivity":"extreme","capitalMode":"independent","timeframe":"5m","startTime":"2026-01-01T00:00","endTime":"2026-01-08T00:00","timezone":"UTC","leverage":3,"feeRate":0.001,"ctMaLength":30,"rsiLength":10,"openSmoothing":5}'
 
 # Poll
 curl http://localhost:8080/api/v1/backtests
@@ -142,7 +153,7 @@ curl http://localhost:8080/api/v1/backtests/<uuid>
 curl http://localhost:8080/api/v1/backtests/<uuid>/trades?limit=100
 ```
 
-A run moves through `pending → running → completed | failed`; `progress` is 0–100 and `candlesProcessed` updates during replay. `summary` is populated on completion. Trades are persisted before the run is marked complete.
+`capitalMode` is `compound` (one shared pool, positions compound, the run stops on liquidation/capital exhaustion) or `independent` (every trade receives the full initial capital and the run continues after losers, with aggregate results). A run moves through `pending → running → completed | failed`; `progress` is 0–100 and `candlesProcessed` updates during replay. `summary` is populated on completion. Trades are persisted before the run is marked complete.
 
 Delete a run (and its trades):
 
@@ -174,9 +185,10 @@ Envelope types:
 | `snapshot` | full `LiveSnapshot` (initial + periodic updates) |
 | `signal` | `Signal` — any persisted transition |
 | `exit_pending` | `{ signal, pending }` — provisional, unconfirmed exit alert |
+| `refresh` | `{ report, snapshots }` — one application-wide cycle with a shared `updateId` |
 | `error` | `{ message }` for a stream-level problem |
 
-Clients should reconnect with backoff. The reference UI reconnects after 3 seconds and merges snapshots by `(exchange, symbol, timeframe)`.
+Clients should reconnect with backoff. The reference UI reconnects with exponential backoff, merges snapshots by `(exchange, symbol, timeframe)` keeping the newest `updatedAt`, and applies `refresh` envelopes atomically so every panel shows the same cycle.
 
 ## cURL examples for the full flow
 
@@ -190,8 +202,14 @@ curl -s http://localhost:8080/api/v1/live/status | jq '.count, .config'
 # 3. Inspect the latest snapshot
 curl -s "http://localhost:8080/api/v1/live/snapshots?exchange=binance&symbol=BTCUSDT&timeframe=1m" | jq '.data[0].indicators'
 
-# 4. Queue a 3-day 1m backtest
+# 4. Run one application-wide refresh
+curl -s -X POST http://localhost:8080/api/v1/live/refresh | jq '.data.report.updateId, .data.report.snapshotCount'
+
+# 5. Filtered history summary
+curl -s "http://localhost:8080/api/v1/signals/summary?exchange=binance" | jq
+
+# 6. Queue a 3-day 1m backtest
 curl -s -X POST http://localhost:8080/api/v1/backtests \
   -H 'Content-Type: application/json' \
-  -d '{"initialCapital":10000,"symbol":"BTCUSDT","exchange":"binance","sensitivity":"regular","timeframe":"1m","startTime":"2026-01-01T00:00","endTime":"2026-01-04T00:00","timezone":"UTC","leverage":1,"feeRate":0.001,"ctMaLength":30,"rsiLength":10,"openSmoothing":5}' | jq
+  -d '{"initialCapital":10000,"symbol":"BTCUSDT","exchange":"binance","entrySensitivity":"regular","exitSensitivity":"regular","capitalMode":"compound","timeframe":"1m","startTime":"2026-01-01T00:00","endTime":"2026-01-04T00:00","timezone":"UTC","leverage":1,"feeRate":0.001,"ctMaLength":30,"rsiLength":10,"openSmoothing":5}' | jq
 ```

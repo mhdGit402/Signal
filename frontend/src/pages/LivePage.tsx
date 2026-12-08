@@ -38,7 +38,8 @@ import { Badge, Button, Card, CardBody, CardHeader, EmptyState, Select, SectionT
 
 const EXCHANGES = ['binance', 'bybit', 'okx'] as const
 const TIMEFRAMES: Timeframe[] = ['1m', '5m', '15m']
-const DEFAULT_SYMBOLS = ['BTCUSDT', 'SOLUSDT']
+// Only used when the trading-pair registry is still empty (first paint).
+const FALLBACK_SYMBOLS = ['BTCUSDT', 'SOLUSDT']
 const OPEN_STATUSES = new Set([
   'EXTREME_DETECTED',
   'WAITING_REVERSAL',
@@ -233,11 +234,14 @@ export function LivePage() {
   const snapshotKey = keyOf(exchange, symbol, timeframe)
   const snapshot = snapshots[snapshotKey]
   const allSnapshots = useMemo(() => Object.values(snapshots), [snapshots])
+  // The trading-pair registry is authoritative. Snapshots and the active
+  // config are merged in so a newly-added symbol never disappears mid-stream.
   const symbols = useMemo(() => {
-    const set = new Set<string>(DEFAULT_SYMBOLS)
+    const set = new Set<string>()
     registrySymbols.forEach((item) => set.add(item))
     allSnapshots.forEach((item) => set.add(item.symbol))
     if (config?.symbol) set.add(config.symbol)
+    if (set.size === 0) FALLBACK_SYMBOLS.forEach((item) => set.add(item))
     return Array.from(set).sort()
   }, [allSnapshots, config, registrySymbols])
 

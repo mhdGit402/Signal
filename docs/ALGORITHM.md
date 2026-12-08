@@ -126,7 +126,9 @@ The CT candle colour is used only for **entry confirmation** and provisional exi
 
 Bands are configurable; defaults are `upperBand=20`, `upperExtreme=30`, `lowerBand=−20`, `lowerExtreme=−30`.
 
-### Regular sensitivity
+Entry and exit sensitivity are independent settings. The entry rule only decides when a setup is armed and confirmed; the exit rule only decides when an open trade closes. Changing one never changes the other.
+
+### Entry sensitivity — regular
 
 A setup is armed when the oscillator **enters** the band:
 
@@ -135,7 +137,7 @@ A setup is armed when the oscillator **enters** the band:
 
 A jump from below the band straight through `upperExtreme` (e.g. 19 → 31) does **not** enter the band and therefore does not arm a regular setup.
 
-### High sensitivity
+### Entry sensitivity — high
 
 A complete cross beyond the outer threshold:
 
@@ -146,10 +148,15 @@ Touching exactly ±30 does not qualify.
 
 ### Exit extremes
 
-Exit monitoring uses the **outer extreme only**, for both sensitivities:
+Exit monitoring always uses the **outer extreme**, regardless of entry sensitivity:
 
 - SHORT exits after the oscillator reaches a **negative** extreme (`≤ lowerExtreme`).
 - LONG exits after the oscillator reaches a **positive** extreme (`≥ upperExtreme`).
+
+How the exit completes depends on **exit sensitivity**:
+
+- **Regular**: record the exit extreme, then wait for a closed candle whose HARSI colour has reverted toward the trade side (strictly later candle). Close at that candle's close.
+- **Extreme**: close on the first opposite-extreme touch. The live engine also evaluates the forming candle with the latest market price and records the exit exactly once at that price (`ExitAtPrice`). This is the only place where an intrabar price can complete a trade.
 
 ---
 
@@ -173,11 +180,13 @@ IDLE
                                                                           └─► WAITING_EXIT_EXTREME
                                                                                  │
                                                                                  ├─ opposite extreme
-                                                                                 │    ─► EXIT_REVERSAL_DETECTED
-                                                                                 │           │
-                                                                                 │           └─ HARSI colour flip
-                                                                                 │              (strictly later candle)
-                                                                                 │              ─► COMPLETED
+                                                                                 │    ├─ exit=extreme ─► COMPLETED
+                                                                                 │    │                 (first touch; intrabar price)
+                                                                                 │    └─ exit=regular ─► EXIT_REVERSAL_DETECTED
+                                                                                 │                          │
+                                                                                 │                          └─ HARSI colour flip
+                                                                                 │                             (strictly later candle)
+                                                                                 │                             ─► COMPLETED
                                                                                  │
                                                                                  └─ (monitoring)
 ```
@@ -231,7 +240,7 @@ Signal `status` values exposed by the API: `EXTREME_DETECTED`, `WAITING_REVERSAL
 Applies identically to live snapshots and backtests:
 
 ```
-margin      = current capital              (100% of capital per trade)
+margin      = capital allocated to this trade
 notional    = margin × leverage
 quantity    = notional / entryPrice
 
@@ -240,11 +249,17 @@ SHORT gross = (entryPrice − exitPrice) × quantity
 
 fees        = (quantity × entryPrice + quantity × exitPrice) × feeRate
 net         = gross − fees
-finalCapital = capital + net
+finalCapital = margin + net
 ```
 
-- Capital compounds trade by trade after fees.
-- Capital is floored at zero; once wiped out, no further trades are taken.
+Live snapshots always size a trade from the configured capital (100% of it). Backtests choose how capital is allocated:
+
+- **Compound** (`capitalMode = compound`, default): one shared pool. Each trade's margin is the current capital, so gains and losses compound. The run stops and is marked terminated if the account is liquidated or capital is exhausted.
+- **Independent** (`capitalMode = independent`): every trade receives the full initial capital. A loser does not reduce the next trade's margin, and the run continues after liquidations; results are aggregated.
+
+In both modes:
+
+- `net` is floored at `−margin` and flagged `liquidated` when the loss would exceed the allocated margin; `finalCapital` is floored at zero.
 - Backtests force-close an open position at the last available candle with `exitReason = END_OF_PERIOD`.
 
 ---
@@ -254,7 +269,9 @@ finalCapital = capital + net
 - All decisions use **closed candles** only, in ascending close-time order.
 - Backtests fetch a warm-up window before the requested range so indicators are fully seeded, but no indicator value from after a decision candle is ever used.
 - Live streams recompute over a rolling window of recent closed candles; persistence is idempotent on `(exchange, symbol, timeframe, direction, extreme_time, config_hash)`.
-- `configHash` is a stable fingerprint of the algorithm inputs (sensitivity, RSI length, smoothing, CT MA length/type, bands, capital, leverage, fee). Changing live parameters cannot overwrite another configuration's signals.
+- Live prices arrive continuously over exchange WebSockets with REST recovery and reconnect/backoff. A single authoritative `MarketStore` row per exchange+symbol rejects older/duplicate timestamps; ticker stats never move the canonical price backwards.
+- Extreme-exit evaluation is the only intrabar decision. It previews indicators on the forming candle using the latest canonical price, never mutates confirmed state, and records the exit once (idempotent `ExitAtPrice`).
+- `configHash` is a stable fingerprint of the algorithm inputs (entry sensitivity, exit sensitivity, RSI length, smoothing, CT MA length/type, bands, capital, leverage, fee). Changing live parameters cannot overwrite another configuration's signals.
 
 ---
 
@@ -262,6 +279,8 @@ finalCapital = capital + net
 
 `backend/internal/indicators/indicators_test.go` contains a batch reference implementation of Pine's RSI and the full HARSI construction and compares it against the streaming implementation across several parameter sets (including `smoothing > rsi length`). Additional tests cover candle colour, CT volume MA and extreme-zone boundaries.
 
-`backend/internal/algorithm/engine_test.go` walks full lifecycles: extreme → reversal → entry → exit, invalidation before confirmation, same-candle confirmation, regular band-entry semantics, high-sensitivity crosses, and event ordering.
+`backend/internal/algorithm/engine_test.go` walks full lifecycles: extreme → reversal → entry → exit, invalidation before confirmation, same-candle confirmation, regular band-entry semantics, high-sensitivity crosses, independent entry/exit sensitivity, extreme exit on first opposite-extreme touch, `ExitAtPrice` idempotency and event ordering.
 
-`backend/internal/backtest/backtest_test.go` verifies sizing, fees, compounding, drawdown, capital clamping, skipped invalid prices and preservation of entry/exit timestamps.
+`backend/internal/backtest/backtest_test.go` verifies sizing, fees, compounding, independent capital continuing after liquidation, compound termination, drawdown, capital clamping, per-trade exit sensitivity, skipped invalid prices and preservation of entry/exit timestamps.
+
+`backend/internal/strategy/strategy_test.go` verifies that `Preview` (the intrabar path used by extreme exits) never mutates confirmed indicator state. `backend/internal/live/market_test.go` verifies canonical-price ordering, duplicate rejection, ticker/rest fallback behaviour and staleness; `backend/internal/live/manager_test.go` verifies the open-candle freshness guard used by real-time evaluation. `backend/internal/store/signals_test.go` verifies the optional filter predicate (including one-sided date bounds and entry/exit sensitivity). `backend/internal/db/migrate_test.go` verifies idempotent migration and preservation of populated V1 data. `backend/internal/api/openapi_test.go` verifies the spec parses, matches the server version and documents the refresh/summary/market endpoints.

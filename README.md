@@ -5,9 +5,11 @@ A self-hosted, deterministic signal platform that ports two TradingView studies 
 - **Heikin-Ashi RSI oscillator** (`heikin ashi rsi oscillator Source.txt`) for extreme detection and reversals.
 - **CT Volume candles** (`ct volume indicator Source.txt`) for entry confirmation.
 
-The engine runs live across **Binance, Bybit and OKX** on `1m`, `5m` and `15m`, streams updates over WebSocket, and can replay any historical window candle-by-candle with fees, leverage and a persisted equity curve.
+The engine runs live across **Binance, Bybit and OKX** on `1m`, `5m` and `15m`, maintains a resilient exchange WebSocket per pair with REST recovery, and evaluates every closed candle as it arrives. A single authoritative latest-price row per exchange+symbol feeds every panel and the real-time exit evaluator, while confirmed candle data stays separate from the continuous price. It can also replay any historical window candle-by-candle with fees, leverage, compound or independent capital and a persisted equity curve.
 
 > Signal is an analysis tool. It never places orders and is not financial advice.
+
+**Current version: 1.2.0** — see [`docs/CHANGELOG.md`](docs/CHANGELOG.md) for the zero-day update (real-time sync, entry/exit sensitivity, capital modes, responsive UI).
 
 ---
 
@@ -45,9 +47,12 @@ docker compose down -v       # also delete persisted data
 
 ## What you get
 
-- **Live dashboard** — price, current HARSI/CT state, engine state machine, trade plan, unrealised P&L, live event feed, open setups across all streams.
-- **Signal history** — server-side filters (exchange, symbol, timeframe, sensitivity, direction, status, date range), full pagination, and a detail page with every lifecycle event, candle snapshot and config hash.
-- **Backtesting** — exchange-native history with warm-up, strict no-lookahead replay, compounding position sizing, fees, leverage, equity curve, drawdown, persisted trades and a saved preset.
+- **Live dashboard** — continuous exchange WebSocket prices, canonical latest price shared by every panel, current HARSI/CT state, engine state machine, trade plan, unrealised P&L, live event feed, provisional exit alerts and open setups across all streams.
+- **Real-time evaluation** — closed candles drive entries/exits; with `extreme` exit sensitivity the engine also checks the live price intrabar so a confirmed opposite-extreme exit is recorded once, immediately.
+- **Signal history** — server-side filters (exchange, symbol from the pair registry, timeframe, entry sensitivity, exit sensitivity, direction, status, date range), a filtered summary computed from the exact same predicate, full pagination, and a detail page with every lifecycle event, candle snapshot and config hash.
+- **Backtesting** — exchange-native history with warm-up, strict no-lookahead replay, **compound or independent capital**, separate entry/exit sensitivity, fees, leverage, equity curve, drawdown, persisted trades and a saved preset.
+- **Application-wide refresh** — one manual refresh runs a single backend cycle shared by all sections; concurrent callers share the in-flight cycle and every stream in the report carries the same update id.
+- **Responsive UI** — fixed desktop sidebar and mobile bottom navigation, accessible refresh controls, a matching favicon and a local/UTC timestamp display toggle that never changes stored data.
 - **Settings** — live-only configuration (separate from the backtest preset), exchange enable/disable, engine/stream health.
 - **Docs** — in-app strategy documentation plus `docs/` in the repository.
 
@@ -61,7 +66,9 @@ docker compose down -v       # also delete persisted data
 2. **Reversal** — the HARSI candle flips colour against the extreme.
 3. **Confirmation** — the CT candle colour matches the direction **and** price closes beyond the EMA. Only then is an entry taken, at that candle's close.
 4. **Exit extreme** — the oscillator reaches the opposite extreme.
-5. **Exit reversal** — the HARSI candle flips toward the trade side on a **later** candle; the trade closes at that close.
+5. **Exit reversal** — with **regular** exit sensitivity, the HARSI candle flips toward the trade side on a **later** candle and the trade closes at that close. With **extreme** exit sensitivity, the trade closes on the first opposite-extreme touch (live price is checked intrabar); the exit is recorded exactly once.
+
+Entry and exit sensitivity are independent. Entry sensitivity (`regular` band entry vs `high` cross beyond) never relaxes the exit rule, and vice versa.
 
 If the oscillator reaches the opposite extreme before confirmation, the setup is marked `INVALIDATED` and kept in history — never discarded. Every transient transition (`REVERSAL_DETECTED`, `ENTRY_CONFIRMED`, `EXIT_REVERSAL_DETECTED`) is persisted as an event.
 
@@ -137,12 +144,15 @@ Live and backtest configurations are intentionally **separate**:
 | Open smoothing | `5` | Project default (Pine source: 1) |
 | CT MA length | `30` | Project default (Pine source: 20) |
 | CT MA type | `SMA` | `SMA` or `EMA` |
-| Sensitivity | `regular` | `regular` band-entry or `high` cross-beyond |
+| Entry sensitivity | `regular` | `regular` band-entry or `high` cross-beyond |
+| Exit sensitivity | `regular` | `regular` reverted-colour candle or `extreme` first opposite-extreme touch |
 | Bands | `±20` / `±30` | Enter band vs. outer extreme |
-| Capital | `10000` | Full capital used as margin per trade |
+| Capital | `10000` | Live capital used as margin per trade |
+| Capital mode (backtest) | `compound` | `compound` shared pool or `independent` fixed capital per trade |
 | Leverage | `1` | 1–125 |
 | Fee rate | `0.001` | 0.1% per side |
 | Data mode | `candle_close` | Only closed candles drive decisions |
+| Time display | device local | Local/UTC toggle is display-only; storage and transport stay UTC |
 
 Exchange endpoints can be overridden with `BINANCE_BASE_URL`, `BYBIT_BASE_URL`, `OKX_BASE_URL`.
 
@@ -150,7 +160,7 @@ Exchange endpoints can be overridden with `BINANCE_BASE_URL`, `BYBIT_BASE_URL`, 
 
 ## Testing
 
-Backend unit tests cover the indicator math against batch reference implementations, the full algorithm lifecycle, exchange paging/future-candle filtering, position sizing/fees/drawdown, and config validation:
+Backend unit tests cover the indicator math against batch reference implementations, the full algorithm lifecycle, independent entry/exit sensitivity, real-time `ExitAtPrice` idempotency, non-mutating intrabar previews, the live open-candle freshness guard, compound vs independent capital, canonical market-price ordering/staleness, optional signal filters, schema migration and the OpenAPI contract. Migration integration tests run when `TEST_DATABASE_URL` points at a throwaway Postgres instance.
 
 ```bash
 cd backend
@@ -195,7 +205,10 @@ GET    /api/v1/candles?exchange=&symbol=&timeframe=&limit=
 GET    /api/v1/algorithm/config       PUT   /api/v1/algorithm/config
 GET    /api/v1/live/status
 GET    /api/v1/live/snapshots
+GET    /api/v1/live/markets           (authoritative latest price per pair)
+POST   /api/v1/live/refresh           (one shared application-wide cycle)
 GET    /api/v1/signals                (filters + pagination)
+GET    /api/v1/signals/summary        (same filters, aggregated metrics)
 GET    /api/v1/signals/active
 GET    /api/v1/signals/:id            (includes events)
 GET    /api/v1/backtests/config       PUT   /api/v1/backtests/config
@@ -211,13 +224,14 @@ See [`docs/API.md`](docs/API.md) for request/response examples.
 
 ---
 
-## Notes & limitations (V1)
+## Notes & limitations
 
 - Signal generation only; no order execution, wallets or exchange API keys.
-- Funding, slippage and borrow costs are not modelled.
-- The forming candle is shown for context and can raise a **provisional exit alert**, but it never confirms an entry or exit.
-- Exchange outages postpone evaluation; candles are never interpolated.
-- Data is public market OHLCV from each exchange's REST API. Rate limits are respected with paging and polling intervals.
+- Funding, slippage, borrow and spread costs are not modelled.
+- Only **closed** candles confirm entries, exits and invalidation. The forming candle is shown for context and can raise a **provisional exit alert**; it never confirms a regular exit. The one exception is an `extreme` exit, which intentionally evaluates the latest market price intrabar and records the exit once.
+- The latest market price (WebSocket/restored) and the last confirmed candle are deliberately distinct. Stale prices are labelled and never overwrite newer rows.
+- Exchange outages postpone evaluation; candles are never interpolated. WebSocket clients reconnect with backoff and the engine recovers gaps over REST.
+- Data is public market OHLCV from each exchange. Rate limits are respected with paging and polling intervals.
 
 ## License
 

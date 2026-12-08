@@ -15,7 +15,7 @@ import { cn } from '@/lib/cn'
 import { TimeDisplayToggle } from '@/lib/timezone'
 import type { Health } from '@/lib/types'
 
-const APP_VERSION = '1.1.0'
+const APP_VERSION = '1.2.0'
 
 const navigation = [
   { to: '/', label: 'Live', longLabel: 'Live signals', icon: Activity, end: true },
