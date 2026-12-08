@@ -59,9 +59,9 @@ func run() error {
 	}
 
 	registry := exchange.NewRegistry(
-		exchange.NewBinance(cfg.BinanceBaseURL, cfg.HTTPTimeout, logger),
-		exchange.NewBybit(cfg.BybitBaseURL, cfg.HTTPTimeout, logger),
-		exchange.NewOKX(cfg.OKXBaseURL, cfg.HTTPTimeout, logger),
+		exchange.NewBinance(cfg.BinanceBaseURL, cfg.BinanceWSURL, cfg.HTTPTimeout, logger),
+		exchange.NewBybit(cfg.BybitBaseURL, cfg.BybitWSURL, cfg.HTTPTimeout, logger),
+		exchange.NewOKX(cfg.OKXBaseURL, cfg.OKXWSURL, cfg.HTTPTimeout, logger),
 	)
 
 	hub := ws.NewHub(logger)

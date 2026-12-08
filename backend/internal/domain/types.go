@@ -15,8 +15,14 @@ const (
 	Timeframe5m  = "5m"
 	Timeframe15m = "15m"
 
-	SensitivityRegular = "regular"
-	SensitivityHigh    = "high"
+	EntrySensitivityRegular = "regular"
+	EntrySensitivityHigh    = "high"
+
+	ExitSensitivityRegular = "regular"
+	ExitSensitivityExtreme = "extreme"
+
+	CapitalModeCompound    = "compound"
+	CapitalModeIndependent = "independent"
 
 	DataModeCandleClose = "candle_close"
 )
@@ -69,6 +75,27 @@ type Ticker struct {
 	Time         time.Time `json:"time"`
 }
 
+// MarketPriceSnapshot is the authoritative, per-symbol latest-price state. It
+// is persisted so a restart can recover the last known price before the first
+// exchange event arrives.
+type MarketPriceSnapshot struct {
+	Exchange         string    `json:"exchange"`
+	Symbol           string    `json:"symbol"`
+	Price            float64   `json:"price"`
+	Change24hPct     float64   `json:"change24hPct"`
+	High24h          float64   `json:"high24h"`
+	Low24h           float64   `json:"low24h"`
+	Volume24h        float64   `json:"volume24h"`
+	MarketTime       time.Time `json:"marketTime"`
+	Source           string    `json:"source"`
+	Sequence         int64     `json:"sequence"`
+	Connected        bool      `json:"connected"`
+	ConnectionStatus string    `json:"connectionStatus"`
+	LastEventAt      time.Time `json:"lastEventAt"`
+	UpdateID         string    `json:"updateId"`
+	UpdatedAt        time.Time `json:"updatedAt"`
+}
+
 type Exchange struct {
 	ID        uuid.UUID      `json:"id"`
 	Code      string         `json:"code"`
@@ -90,76 +117,100 @@ type TradingPair struct {
 }
 
 type LiveConfig struct {
-	Exchange      string    `json:"exchange"`
-	Symbol        string    `json:"symbol"`
-	Timeframes    []string  `json:"timeframes"`
-	Sensitivity   string    `json:"sensitivity"`
-	RSILength     int       `json:"rsiLength"`
-	OpenSmoothing int       `json:"openSmoothing"`
-	CTMALength    int       `json:"ctMaLength"`
-	CTMAType      string    `json:"ctMaType"`
-	DataMode      string    `json:"dataMode"`
-	UpperBand     float64   `json:"upperBand"`
-	UpperExtreme  float64   `json:"upperExtreme"`
-	LowerBand     float64   `json:"lowerBand"`
-	LowerExtreme  float64   `json:"lowerExtreme"`
-	Capital       float64   `json:"capital"`
-	Leverage      float64   `json:"leverage"`
-	FeeRate       float64   `json:"feeRate"`
-	UpdatedAt     time.Time `json:"updatedAt"`
+	Exchange         string    `json:"exchange"`
+	Symbol           string    `json:"symbol"`
+	Timeframes       []string  `json:"timeframes"`
+	EntrySensitivity string    `json:"entrySensitivity"`
+	ExitSensitivity  string    `json:"exitSensitivity"`
+	RSILength        int       `json:"rsiLength"`
+	OpenSmoothing    int       `json:"openSmoothing"`
+	CTMALength       int       `json:"ctMaLength"`
+	CTMAType         string    `json:"ctMaType"`
+	DataMode         string    `json:"dataMode"`
+	UpperBand        float64   `json:"upperBand"`
+	UpperExtreme     float64   `json:"upperExtreme"`
+	LowerBand        float64   `json:"lowerBand"`
+	LowerExtreme     float64   `json:"lowerExtreme"`
+	Capital          float64   `json:"capital"`
+	Leverage         float64   `json:"leverage"`
+	FeeRate          float64   `json:"feeRate"`
+	UpdatedAt        time.Time `json:"updatedAt"`
 }
 
 type BacktestConfig struct {
-	InitialCapital float64 `json:"initialCapital"`
-	Symbol         string  `json:"symbol"`
-	Exchange       string  `json:"exchange"`
-	Sensitivity    string  `json:"sensitivity"`
-	Timeframe      string  `json:"timeframe"`
-	StartTime      string  `json:"startTime"`
-	EndTime        string  `json:"endTime"`
-	Timezone       string  `json:"timezone"`
-	Leverage       float64 `json:"leverage"`
-	FeeRate        float64 `json:"feeRate"`
-	CTMALength     int     `json:"ctMaLength"`
-	RSILength      int     `json:"rsiLength"`
-	OpenSmoothing  int     `json:"openSmoothing"`
+	InitialCapital   float64 `json:"initialCapital"`
+	Symbol           string  `json:"symbol"`
+	Exchange         string  `json:"exchange"`
+	EntrySensitivity string  `json:"entrySensitivity"`
+	ExitSensitivity  string  `json:"exitSensitivity"`
+	CapitalMode      string  `json:"capitalMode"`
+	Timeframe        string  `json:"timeframe"`
+	StartTime        string  `json:"startTime"`
+	EndTime          string  `json:"endTime"`
+	Timezone         string  `json:"timezone"`
+	Leverage         float64 `json:"leverage"`
+	FeeRate          float64 `json:"feeRate"`
+	CTMALength       int     `json:"ctMaLength"`
+	RSILength        int     `json:"rsiLength"`
+	OpenSmoothing    int     `json:"openSmoothing"`
 }
 
 type AlgoConfig struct {
-	Sensitivity   string
-	RSILength     int
-	OpenSmoothing int
-	CTMALength    int
-	CTMAType      string
-	UpperBand     float64
-	UpperExtreme  float64
-	LowerBand     float64
-	LowerExtreme  float64
-	Capital       float64
-	Leverage      float64
-	FeeRate       float64
+	EntrySensitivity string
+	ExitSensitivity  string
+	RSILength        int
+	OpenSmoothing    int
+	CTMALength       int
+	CTMAType         string
+	UpperBand        float64
+	UpperExtreme     float64
+	LowerBand        float64
+	LowerExtreme     float64
+	Capital          float64
+	Leverage         float64
+	FeeRate          float64
 }
 
 func LiveConfigToAlgo(c LiveConfig) AlgoConfig {
 	return AlgoConfig{
-		Sensitivity:   c.Sensitivity,
-		RSILength:     c.RSILength,
-		OpenSmoothing: c.OpenSmoothing,
-		CTMALength:    c.CTMALength,
-		CTMAType:      c.CTMAType,
-		UpperBand:     c.UpperBand,
-		UpperExtreme:  c.UpperExtreme,
-		LowerBand:     c.LowerBand,
-		LowerExtreme:  c.LowerExtreme,
-		Capital:       c.Capital,
-		Leverage:      c.Leverage,
-		FeeRate:       c.FeeRate,
+		EntrySensitivity: c.EntrySensitivity,
+		ExitSensitivity:  c.ExitSensitivity,
+		RSILength:        c.RSILength,
+		OpenSmoothing:    c.OpenSmoothing,
+		CTMALength:       c.CTMALength,
+		CTMAType:         c.CTMAType,
+		UpperBand:        c.UpperBand,
+		UpperExtreme:     c.UpperExtreme,
+		LowerBand:        c.LowerBand,
+		LowerExtreme:     c.LowerExtreme,
+		Capital:          c.Capital,
+		Leverage:         c.Leverage,
+		FeeRate:          c.FeeRate,
 	}
 }
 
+func NormalizeSensitivity(value string) string {
+	return strings.ToLower(strings.TrimSpace(value))
+}
+
+func ValidEntrySensitivity(value string) bool {
+	return value == EntrySensitivityRegular || value == EntrySensitivityHigh
+}
+
+func ValidExitSensitivity(value string) bool {
+	return value == ExitSensitivityRegular || value == ExitSensitivityExtreme
+}
+
+func ValidCapitalMode(value string) bool {
+	return value == CapitalModeCompound || value == CapitalModeIndependent
+}
+
 func (c AlgoConfig) Validate() error {
-	if c.Sensitivity != SensitivityRegular && c.Sensitivity != SensitivityHigh {
-		return errors.New("sensitivity must be regular or high")
+	if !ValidEntrySensitivity(c.EntrySensitivity) {
+		return errors.New("entrySensitivity must be regular or high")
+	}
+	if !ValidExitSensitivity(c.ExitSensitivity) {
+		return errors.New("exitSensitivity must be regular or extreme")
 	}
 	if c.RSILength < 2 || c.RSILength > 200 {
 		return errors.New("rsiLength must be between 2 and 200")
@@ -192,7 +243,11 @@ func (c AlgoConfig) Validate() error {
 }
 
 func (c *LiveConfig) Validate() error {
-	c.Sensitivity = strings.ToLower(strings.TrimSpace(c.Sensitivity))
+	c.EntrySensitivity = NormalizeSensitivity(c.EntrySensitivity)
+	c.ExitSensitivity = NormalizeSensitivity(c.ExitSensitivity)
+	if c.ExitSensitivity == "" {
+		c.ExitSensitivity = ExitSensitivityRegular
+	}
 	c.CTMAType = strings.ToUpper(strings.TrimSpace(c.CTMAType))
 	algo := LiveConfigToAlgo(*c)
 	if err := algo.Validate(); err != nil {
@@ -233,20 +288,32 @@ func (c *LiveConfig) Validate() error {
 }
 
 func (c *BacktestConfig) Validate() error {
-	c.Sensitivity = strings.ToLower(strings.TrimSpace(c.Sensitivity))
+	c.EntrySensitivity = NormalizeSensitivity(c.EntrySensitivity)
+	c.ExitSensitivity = NormalizeSensitivity(c.ExitSensitivity)
+	if c.ExitSensitivity == "" {
+		c.ExitSensitivity = ExitSensitivityRegular
+	}
+	c.CapitalMode = strings.ToLower(strings.TrimSpace(c.CapitalMode))
+	if c.CapitalMode == "" {
+		c.CapitalMode = CapitalModeCompound
+	}
+	if !ValidCapitalMode(c.CapitalMode) {
+		return errors.New("capitalMode must be compound or independent")
+	}
 	algo := AlgoConfig{
-		Sensitivity:   c.Sensitivity,
-		RSILength:     c.RSILength,
-		OpenSmoothing: c.OpenSmoothing,
-		CTMALength:    c.CTMALength,
-		CTMAType:      "SMA",
-		UpperBand:     20,
-		UpperExtreme:  30,
-		LowerBand:     -20,
-		LowerExtreme:  -30,
-		Capital:       c.InitialCapital,
-		Leverage:      c.Leverage,
-		FeeRate:       c.FeeRate,
+		EntrySensitivity: c.EntrySensitivity,
+		ExitSensitivity:  c.ExitSensitivity,
+		RSILength:        c.RSILength,
+		OpenSmoothing:    c.OpenSmoothing,
+		CTMALength:       c.CTMALength,
+		CTMAType:         "SMA",
+		UpperBand:        20,
+		UpperExtreme:     30,
+		LowerBand:        -20,
+		LowerExtreme:     -30,
+		Capital:          c.InitialCapital,
+		Leverage:         c.Leverage,
+		FeeRate:          c.FeeRate,
 	}
 	if err := algo.Validate(); err != nil {
 		return err
@@ -344,18 +411,19 @@ const (
 )
 
 type Signal struct {
-	ID            uuid.UUID    `json:"id"`
-	Exchange      string       `json:"exchange"`
-	Symbol        string       `json:"symbol"`
-	Timeframe     string       `json:"timeframe"`
-	Sensitivity   string       `json:"sensitivity"`
-	Direction     Direction    `json:"direction"`
-	Status        SignalStatus `json:"status"`
-	State         SignalState  `json:"state"`
-	ExtremeZone   Zone         `json:"extremeZone"`
-	ExtremeValue  float64      `json:"extremeValue"`
-	ExtremeTime   time.Time    `json:"extremeTime"`
-	ExtremeCandle *Candle      `json:"extremeCandle,omitempty"`
+	ID               uuid.UUID    `json:"id"`
+	Exchange         string       `json:"exchange"`
+	Symbol           string       `json:"symbol"`
+	Timeframe        string       `json:"timeframe"`
+	EntrySensitivity string       `json:"entrySensitivity"`
+	ExitSensitivity  string       `json:"exitSensitivity"`
+	Direction        Direction    `json:"direction"`
+	Status           SignalStatus `json:"status"`
+	State            SignalState  `json:"state"`
+	ExtremeZone      Zone         `json:"extremeZone"`
+	ExtremeValue     float64      `json:"extremeValue"`
+	ExtremeTime      time.Time    `json:"extremeTime"`
+	ExtremeCandle    *Candle      `json:"extremeCandle,omitempty"`
 
 	ReversalTime   *time.Time `json:"reversalTime,omitempty"`
 	ReversalValue  *float64   `json:"reversalValue,omitempty"`
@@ -371,6 +439,7 @@ type Signal struct {
 	ExitTime         *time.Time `json:"exitTime,omitempty"`
 	ExitPrice        *float64   `json:"exitPrice,omitempty"`
 	ExitCandle       *Candle    `json:"exitCandle,omitempty"`
+	ExitReason       string     `json:"exitReason,omitempty"`
 
 	InvalidationReason string   `json:"invalidationReason,omitempty"`
 	LastPrice          *float64 `json:"lastPrice,omitempty"`
@@ -421,19 +490,25 @@ type SignalEvent struct {
 }
 
 type BacktestSummary struct {
-	InitialCapital float64 `json:"initialCapital"`
-	FinalCapital   float64 `json:"finalCapital"`
-	TotalPnL       float64 `json:"totalPnl"`
-	TotalReturnPct float64 `json:"totalReturnPct"`
-	TotalTrades    int     `json:"totalTrades"`
-	Wins           int     `json:"wins"`
-	Losses         int     `json:"losses"`
-	Breakeven      int     `json:"breakeven"`
-	WinRate        float64 `json:"winRate"`
-	GrossProfit    float64 `json:"grossProfit"`
-	GrossLoss      float64 `json:"grossLoss"`
-	TotalFees      float64 `json:"totalFees"`
-	MaxDrawdownPct float64 `json:"maxDrawdownPct"`
+	InitialCapital   float64 `json:"initialCapital"`
+	FinalCapital     float64 `json:"finalCapital"`
+	CapitalMode      string  `json:"capitalMode"`
+	TotalPnL         float64 `json:"totalPnl"`
+	TotalReturnPct   float64 `json:"totalReturnPct"`
+	TotalTrades      int     `json:"totalTrades"`
+	Wins             int     `json:"wins"`
+	Losses           int     `json:"losses"`
+	Breakeven        int     `json:"breakeven"`
+	WinRate          float64 `json:"winRate"`
+	GrossProfit      float64 `json:"grossProfit"`
+	GrossLoss        float64 `json:"grossLoss"`
+	TotalFees        float64 `json:"totalFees"`
+	MaxDrawdownPct   float64 `json:"maxDrawdownPct"`
+	AveragePnL       float64 `json:"averagePnl"`
+	AverageWin       float64 `json:"averageWin"`
+	AverageLoss      float64 `json:"averageLoss"`
+	LiquidatedTrades int     `json:"liquidatedTrades"`
+	TerminatedEarly  bool    `json:"terminatedEarly"`
 }
 
 type Backtest struct {
@@ -443,7 +518,9 @@ type Backtest struct {
 	Exchange         string           `json:"exchange"`
 	Symbol           string           `json:"symbol"`
 	Timeframe        string           `json:"timeframe"`
-	Sensitivity      string           `json:"sensitivity"`
+	EntrySensitivity string           `json:"entrySensitivity"`
+	ExitSensitivity  string           `json:"exitSensitivity"`
+	CapitalMode      string           `json:"capitalMode"`
 	StartTime        time.Time        `json:"startTime"`
 	EndTime          time.Time        `json:"endTime"`
 	Timezone         string           `json:"timezone"`
@@ -463,28 +540,53 @@ type Backtest struct {
 }
 
 type BacktestTrade struct {
-	ID             int64          `json:"id"`
-	BacktestID     uuid.UUID      `json:"backtestId"`
-	Seq            int            `json:"seq"`
-	Direction      Direction      `json:"direction"`
-	EntryPrice     float64        `json:"entryPrice"`
-	ExitPrice      float64        `json:"exitPrice"`
-	EntryTime      time.Time      `json:"entryTime"`
-	ExitTime       time.Time      `json:"exitTime"`
-	EntryCandle    map[string]any `json:"entryCandle,omitempty"`
-	ExitCandle     map[string]any `json:"exitCandle,omitempty"`
-	Quantity       float64        `json:"quantity"`
-	Margin         float64        `json:"margin"`
-	Notional       float64        `json:"notional"`
-	Leverage       float64        `json:"leverage"`
-	Fees           float64        `json:"fees"`
-	GrossPnL       float64        `json:"grossPnl"`
-	NetPnL         float64        `json:"netPnl"`
-	PnLPct         float64        `json:"pnlPct"`
-	InitialCapital float64        `json:"initialCapital"`
-	FinalCapital   float64        `json:"finalCapital"`
-	ExitReason     string         `json:"exitReason"`
-	CreatedAt      time.Time      `json:"createdAt"`
+	ID              int64          `json:"id"`
+	BacktestID      uuid.UUID      `json:"backtestId"`
+	Seq             int            `json:"seq"`
+	Direction       Direction      `json:"direction"`
+	EntryPrice      float64        `json:"entryPrice"`
+	ExitPrice       float64        `json:"exitPrice"`
+	EntryTime       time.Time      `json:"entryTime"`
+	ExitTime        time.Time      `json:"exitTime"`
+	EntryCandle     map[string]any `json:"entryCandle,omitempty"`
+	ExitCandle      map[string]any `json:"exitCandle,omitempty"`
+	Quantity        float64        `json:"quantity"`
+	Margin          float64        `json:"margin"`
+	Notional        float64        `json:"notional"`
+	Leverage        float64        `json:"leverage"`
+	Fees            float64        `json:"fees"`
+	GrossPnL        float64        `json:"grossPnl"`
+	NetPnL          float64        `json:"netPnl"`
+	PnLPct          float64        `json:"pnlPct"`
+	InitialCapital  float64        `json:"initialCapital"`
+	FinalCapital    float64        `json:"finalCapital"`
+	ExitReason      string         `json:"exitReason"`
+	ExitSensitivity string         `json:"exitSensitivity"`
+	Liquidated      bool           `json:"liquidated"`
+	CreatedAt       time.Time      `json:"createdAt"`
+}
+
+// SignalSummary aggregates the same dataset as the signal history table, after
+// applying the active filters. Incomplete (open) trades are counted as signals
+// but are deliberately excluded from completed-trade metrics.
+type SignalSummary struct {
+	TotalSignals       int     `json:"totalSignals"`
+	ConfirmedEntries   int     `json:"confirmedEntries"`
+	Completed          int     `json:"completed"`
+	Open               int     `json:"open"`
+	Wins               int     `json:"wins"`
+	Losses             int     `json:"losses"`
+	Breakeven          int     `json:"breakeven"`
+	WinRate            float64 `json:"winRate"`
+	TotalRealizedPnL   float64 `json:"totalRealizedPnl"`
+	AverageRealizedPnL float64 `json:"averageRealizedPnl"`
+	AverageWin         float64 `json:"averageWin"`
+	AverageLoss        float64 `json:"averageLoss"`
+	AverageDurationSec float64 `json:"averageDurationSec"`
+	LongSignals        int     `json:"longSignals"`
+	ShortSignals       int     `json:"shortSignals"`
+	Liquidated         int     `json:"liquidated"`
+	TotalFees          float64 `json:"totalFees"`
 }
 
 func CandleToMap(c *Candle) map[string]any {

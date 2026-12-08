@@ -10,8 +10,11 @@ import type {
   LiveSnapshot,
   LiveStatus,
   Market,
+  MarketPriceSnapshot,
   Paginated,
+  RefreshResult,
   Signal,
+  SignalSummary,
   Timeframe,
 } from './types'
 
@@ -92,12 +95,15 @@ export const api = {
   liveStatus: () => request<LiveStatus>('/live/status'),
   liveSnapshots: (params?: { exchange?: string; symbol?: string; timeframe?: string }) =>
     request<ApiEnvelope<LiveSnapshot[]>>(`/live/snapshots${query(params || {})}`),
+  liveMarkets: () => request<ApiEnvelope<MarketPriceSnapshot[]>>('/live/markets'),
+  refreshLive: () => request<ApiEnvelope<RefreshResult>>('/live/refresh', { method: 'POST' }),
 
   signals: (params: {
     exchange?: string
     symbol?: string
     timeframe?: string
-    sensitivity?: string
+    entrySensitivity?: string
+    exitSensitivity?: string
     direction?: string
     status?: string
     from?: string
@@ -105,6 +111,17 @@ export const api = {
     limit?: number
     offset?: number
   }) => request<Paginated<Signal>>(`/signals${query(params)}`),
+  signalsSummary: (params: {
+    exchange?: string
+    symbol?: string
+    timeframe?: string
+    entrySensitivity?: string
+    exitSensitivity?: string
+    direction?: string
+    status?: string
+    from?: string
+    to?: string
+  }) => request<ApiEnvelope<SignalSummary>>(`/signals/summary${query(params)}`),
   activeSignals: () => request<ApiEnvelope<Signal[]>>('/signals/active'),
   signal: (id: string) => request<ApiEnvelope<Signal>>(`/signals/${encodeURIComponent(id)}`),
 

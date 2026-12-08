@@ -1,17 +1,22 @@
 openapi: 3.0.3
 info:
   title: Signal Platform API
-  version: 1.0.0
+  version: 1.1.0
   description: |
     REST and WebSocket API for the Signal algorithmic trading platform.
 
     All timestamps are RFC 3339 UTC. Exchange identifiers are lowercase
     (`binance`, `bybit`, `okx`). Timeframes are `1m`, `5m` and `15m`.
 
+    Prices are stored and calculated in UTC and transmitted as UTC timestamps;
+    clients convert to the local/UTC display preference only at render time.
+    A single authoritative latest-price row per exchange+symbol feeds every
+    live panel and the backend exit evaluator.
+
     The WebSocket endpoint is `/ws/v1/signals` and accepts optional
     `exchange`, `symbol` and `timeframe` query parameters. Each message is an
-    envelope with `type` (`snapshot`, `signal`, `exit_pending`, `error`),
-    `exchange`, `symbol`, `timeframe`, `data` and `timestamp`.
+    envelope with `type` (`snapshot`, `signal`, `exit_pending`, `error`,
+    `refresh`), `exchange`, `symbol`, `timeframe`, `data` and `timestamp`.
 servers:
   - url: /api/v1
 paths:
@@ -231,6 +236,58 @@ paths:
                     type: array
                     items:
                       $ref: "#/components/schemas/LiveSnapshot"
+  /live/markets:
+    get:
+      summary: Authoritative latest price per exchange and symbol
+      operationId: getMarketPrices
+      responses:
+        "200":
+          description: Canonical market state
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/MarketPriceSnapshot"
+                  serverTime:
+                    type: string
+                    format: date-time
+  /live/refresh:
+    post:
+      summary: Run one application-wide refresh cycle
+      operationId: refreshLive
+      description: |
+        Validates and retrieves the latest prices, recalculates every
+        price-dependent value, updates the live engine, persists canonical
+        state and returns one coherent snapshot set. Concurrent calls share the
+        in-flight cycle instead of duplicating work.
+      responses:
+        "200":
+          description: Refresh report and refreshed state
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      report:
+                        $ref: "#/components/schemas/RefreshReport"
+                      snapshots:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/LiveSnapshot"
+                      markets:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/MarketPriceSnapshot"
+                      serverTime:
+                        type: string
+                        format: date-time
   /signals:
     get:
       summary: List persisted signals
@@ -248,8 +305,21 @@ paths:
           in: query
           schema:
             $ref: "#/components/schemas/Timeframe"
+        - name: entrySensitivity
+          in: query
+          description: Entry sensitivity filter. The legacy `sensitivity` alias is also accepted.
+          schema:
+            type: string
+            enum: [regular, high]
+        - name: exitSensitivity
+          in: query
+          schema:
+            type: string
+            enum: [regular, extreme]
         - name: sensitivity
           in: query
+          deprecated: true
+          description: Backwards-compatible alias for `entrySensitivity`.
           schema:
             type: string
             enum: [regular, high]
@@ -293,6 +363,66 @@ paths:
                     type: integer
                   offset:
                     type: integer
+  /signals/summary:
+    get:
+      summary: Aggregated history metrics for the active filters
+      operationId: summarizeSignals
+      description: |
+        Uses exactly the same optional predicate as `/signals`. Open signals
+        count as signals and confirmed entries but are excluded from
+        completed-trade metrics. One-sided date bounds are allowed.
+      parameters:
+        - name: exchange
+          in: query
+          schema:
+            type: string
+        - name: symbol
+          in: query
+          schema:
+            type: string
+        - name: timeframe
+          in: query
+          schema:
+            $ref: "#/components/schemas/Timeframe"
+        - name: entrySensitivity
+          in: query
+          schema:
+            type: string
+            enum: [regular, high]
+        - name: exitSensitivity
+          in: query
+          schema:
+            type: string
+            enum: [regular, extreme]
+        - name: direction
+          in: query
+          schema:
+            type: string
+            enum: [LONG, SHORT]
+        - name: status
+          in: query
+          schema:
+            type: string
+        - name: from
+          in: query
+          schema:
+            type: string
+            format: date-time
+        - name: to
+          in: query
+          schema:
+            type: string
+            format: date-time
+      responses:
+        "200":
+          description: Filtered summary
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/SignalSummary"
   /signals/active:
     get:
       summary: List open signals
@@ -600,7 +730,8 @@ components:
         - exchange
         - symbol
         - timeframes
-        - sensitivity
+        - entrySensitivity
+        - exitSensitivity
         - rsiLength
         - openSmoothing
         - ctMaLength
@@ -618,9 +749,12 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/Timeframe"
-        sensitivity:
+        entrySensitivity:
           type: string
           enum: [regular, high]
+        exitSensitivity:
+          type: string
+          enum: [regular, extreme]
         rsiLength:
           type: integer
           minimum: 2
@@ -668,8 +802,12 @@ components:
           type: string
         timeframe:
           $ref: "#/components/schemas/Timeframe"
-        sensitivity:
+        entrySensitivity:
           type: string
+          enum: [regular, high]
+        exitSensitivity:
+          type: string
+          enum: [regular, extreme]
         direction:
           type: string
           enum: [LONG, SHORT]
@@ -710,6 +848,17 @@ components:
           format: date-time
         exitPrice:
           type: number
+        exitExtremeTime:
+          type: string
+          format: date-time
+        exitExtremeValue:
+          type: number
+        exitReversalTime:
+          type: string
+          format: date-time
+        exitReason:
+          type: string
+          description: EXIT_REVERSAL, EXIT_EXTREME, LIQUIDATION or END_OF_PERIOD
         invalidationReason:
           type: string
         unrealizedPnl:
@@ -759,6 +908,10 @@ components:
           type: object
     LiveSnapshot:
       type: object
+      description: |
+        `price` is the authoritative latest market price (continuous,
+        intrabar). `lastClosedCandle` is confirmed candle data used only by the
+        strategy and indicator rules. The two are deliberately separate.
       properties:
         exchange:
           type: string
@@ -768,6 +921,7 @@ components:
           $ref: "#/components/schemas/Timeframe"
         price:
           type: number
+          description: Latest market price shared by every panel and calculation.
         change24hPct:
           type: number
         high24h:
@@ -776,6 +930,19 @@ components:
           type: number
         volume24h:
           type: number
+        marketTime:
+          type: string
+          format: date-time
+        market:
+          $ref: "#/components/schemas/MarketPriceSnapshot"
+        marketStale:
+          type: boolean
+        updateId:
+          type: string
+        lastClosedCandle:
+          $ref: "#/components/schemas/Candle"
+        openCandle:
+          $ref: "#/components/schemas/Candle"
         state:
           type: string
         direction:
@@ -788,18 +955,143 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/Signal"
+        exitPending:
+          type: object
         indicators:
           type: object
+        error:
+          type: string
         updatedAt:
           type: string
           format: date-time
+    MarketPriceSnapshot:
+      type: object
+      properties:
+        exchange:
+          type: string
+        symbol:
+          type: string
+        price:
+          type: number
+        change24hPct:
+          type: number
+        high24h:
+          type: number
+        low24h:
+          type: number
+        volume24h:
+          type: number
+        marketTime:
+          type: string
+          format: date-time
+        source:
+          type: string
+          description: websocket, websocket-kline or rest
+        sequence:
+          type: integer
+          format: int64
+          description: Monotonic per-process sequence used to reject stale writes.
+        connected:
+          type: boolean
+        connectionStatus:
+          type: string
+        lastEventAt:
+          type: string
+          format: date-time
+        updateId:
+          type: string
+        updatedAt:
+          type: string
+          format: date-time
+    RefreshReport:
+      type: object
+      properties:
+        updateId:
+          type: string
+          description: Shared by every stream in this refresh cycle.
+        startedAt:
+          type: string
+          format: date-time
+        completedAt:
+          type: string
+          format: date-time
+        durationMs:
+          type: integer
+        snapshotCount:
+          type: integer
+        errors:
+          type: array
+          items:
+            type: string
+        streams:
+          type: array
+          items:
+            type: object
+            properties:
+              exchange:
+                type: string
+              symbol:
+                type: string
+              timeframe:
+                $ref: "#/components/schemas/Timeframe"
+              price:
+                type: number
+              updateId:
+                type: string
+              marketTime:
+                type: string
+                format: date-time
+              error:
+                type: string
+    SignalSummary:
+      type: object
+      description: |
+        Aggregates the same filtered dataset as the history table. Open signals
+        are excluded from completed-trade metrics.
+      properties:
+        totalSignals:
+          type: integer
+        confirmedEntries:
+          type: integer
+        completed:
+          type: integer
+        open:
+          type: integer
+        wins:
+          type: integer
+        losses:
+          type: integer
+        breakeven:
+          type: integer
+        winRate:
+          type: number
+        totalRealizedPnl:
+          type: number
+        averageRealizedPnl:
+          type: number
+        averageWin:
+          type: number
+        averageLoss:
+          type: number
+        averageDurationSec:
+          type: number
+        longSignals:
+          type: integer
+        shortSignals:
+          type: integer
+        liquidated:
+          type: integer
+        totalFees:
+          type: number
     BacktestConfig:
       type: object
       required:
         - initialCapital
         - symbol
         - exchange
-        - sensitivity
+        - entrySensitivity
+        - exitSensitivity
+        - capitalMode
         - timeframe
         - leverage
         - feeRate
@@ -816,9 +1108,21 @@ components:
         exchange:
           type: string
           enum: [binance, bybit, okx]
-        sensitivity:
+        entrySensitivity:
           type: string
           enum: [regular, high]
+        exitSensitivity:
+          type: string
+          enum: [regular, extreme]
+        capitalMode:
+          type: string
+          enum: [compound, independent]
+          default: compound
+          description: |
+            compound: shared capital, positions compound and the run stops on
+            liquidation/capital exhaustion. independent: every trade receives
+            the same fixed initial capital and the run continues after losers,
+            with aggregate results.
         timeframe:
           $ref: "#/components/schemas/Timeframe"
         startTime:
@@ -869,7 +1173,11 @@ components:
           type: string
         timeframe:
           $ref: "#/components/schemas/Timeframe"
-        sensitivity:
+        entrySensitivity:
+          type: string
+        exitSensitivity:
+          type: string
+        capitalMode:
           type: string
         startTime:
           type: string
@@ -915,6 +1223,8 @@ components:
           type: number
         finalCapital:
           type: number
+        capitalMode:
+          type: string
         totalPnl:
           type: number
         totalReturnPct:
@@ -937,6 +1247,16 @@ components:
           type: number
         maxDrawdownPct:
           type: number
+        averagePnl:
+          type: number
+        averageWin:
+          type: number
+        averageLoss:
+          type: number
+        liquidatedTrades:
+          type: integer
+        terminatedEarly:
+          type: boolean
     BacktestTrade:
       type: object
       properties:
@@ -982,3 +1302,7 @@ components:
           type: number
         exitReason:
           type: string
+        exitSensitivity:
+          type: string
+        liquidated:
+          type: boolean

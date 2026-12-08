@@ -101,6 +101,94 @@ func TestBuildResultsClampsLossAtAvailableCapital(t *testing.T) {
 	}
 }
 
+func TestBuildResultsIndependentCapitalContinuesAfterLiquidation(t *testing.T) {
+	bt := domain.Backtest{
+		ID:             uuid.New(),
+		InitialCapital: 1000,
+		Leverage:       10,
+		FeeRate:        0.001,
+		CapitalMode:    domain.CapitalModeIndependent,
+	}
+	raw := []rawTrade{
+		{signal: &domain.Signal{Direction: domain.Long}, entryPrice: 100, exitPrice: 90},
+		{signal: &domain.Signal{Direction: domain.Long}, entryPrice: 100, exitPrice: 120},
+	}
+	trades, summary := buildResults(raw, bt)
+	if len(trades) != 2 {
+		t.Fatalf("independent mode must continue after a liquidation, trades=%d", len(trades))
+	}
+	if !trades[0].Liquidated {
+		t.Fatal("first trade should be marked liquidated")
+	}
+	if trades[0].ExitReason != "LIQUIDATION" {
+		t.Fatalf("liquidation reason=%q", trades[0].ExitReason)
+	}
+	almost(t, "liquidated net", trades[0].NetPnL, -1000)
+	almost(t, "second margin", trades[1].Margin, 1000)
+	almost(t, "second initial capital", trades[1].InitialCapital, 1000)
+
+	secondQty := 1000.0 * 10 / 100.0
+	secondGross := (120.0 - 100.0) * secondQty
+	secondFees := (secondQty*100.0 + secondQty*120.0) * 0.001
+	almost(t, "second net", trades[1].NetPnL, secondGross-secondFees)
+	almost(t, "aggregate final capital", summary.FinalCapital, 1000-1000+secondGross-secondFees)
+	almost(t, "aggregate pnl", summary.TotalPnL, -1000+secondGross-secondFees)
+	if summary.LiquidatedTrades != 1 {
+		t.Fatalf("liquidated trades=%d want 1", summary.LiquidatedTrades)
+	}
+	if summary.TerminatedEarly {
+		t.Fatal("independent mode must not terminate the run")
+	}
+	if summary.CapitalMode != domain.CapitalModeIndependent {
+		t.Fatalf("capital mode=%q", summary.CapitalMode)
+	}
+}
+
+func TestBuildResultsCompoundTerminatesAfterLiquidation(t *testing.T) {
+	bt := domain.Backtest{
+		ID:             uuid.New(),
+		InitialCapital: 1000,
+		Leverage:       10,
+		FeeRate:        0.001,
+		CapitalMode:    domain.CapitalModeCompound,
+	}
+	raw := []rawTrade{
+		{signal: &domain.Signal{Direction: domain.Long}, entryPrice: 100, exitPrice: 90},
+		{signal: &domain.Signal{Direction: domain.Long}, entryPrice: 100, exitPrice: 120},
+	}
+	trades, summary := buildResults(raw, bt)
+	if len(trades) != 1 {
+		t.Fatalf("compound mode must stop after the account is wiped out, trades=%d", len(trades))
+	}
+	if !summary.TerminatedEarly {
+		t.Fatal("compound mode should report early termination")
+	}
+	if !trades[0].Liquidated {
+		t.Fatal("trade should be marked liquidated")
+	}
+}
+
+func TestBuildResultsRecordsPerTradeExitSensitivity(t *testing.T) {
+	bt := domain.Backtest{
+		ID:              uuid.New(),
+		InitialCapital:  1000,
+		Leverage:        1,
+		FeeRate:         0,
+		ExitSensitivity: domain.ExitSensitivityRegular,
+	}
+	raw := []rawTrade{{
+		signal:     &domain.Signal{Direction: domain.Long, ExitSensitivity: domain.ExitSensitivityExtreme},
+		entryPrice: 100, exitPrice: 110, exitReason: "EXIT_EXTREME",
+	}}
+	trades, _ := buildResults(raw, bt)
+	if trades[0].ExitSensitivity != domain.ExitSensitivityExtreme {
+		t.Fatalf("trade exit sensitivity=%q want extreme", trades[0].ExitSensitivity)
+	}
+	if trades[0].ExitReason != "EXIT_EXTREME" {
+		t.Fatalf("exit reason=%q", trades[0].ExitReason)
+	}
+}
+
 func TestBuildResultsTracksDrawdown(t *testing.T) {
 	bt := domain.Backtest{
 		ID:             uuid.New(),

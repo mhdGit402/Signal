@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Filter, RefreshCw, Search, X } from 'lucide-react'
+import { Filter, RefreshCw, X } from 'lucide-react'
 import { api } from '@/lib/api'
 import { cn } from '@/lib/cn'
-import type { Signal, Timeframe } from '@/lib/types'
+import { fmtNumber, fmtPct, fmtSigned, pnlTone, timeAgo } from '@/lib/format'
+import type { Signal, SignalSummary, Timeframe } from '@/lib/types'
 import { SignalTable } from '@/components/SignalTable'
 import {
   Badge,
@@ -34,7 +35,8 @@ interface Filters {
   exchange: string
   symbol: string
   timeframe: string
-  sensitivity: string
+  entrySensitivity: string
+  exitSensitivity: string
   direction: string
   status: string
   from: string
@@ -45,11 +47,52 @@ const emptyFilters: Filters = {
   exchange: '',
   symbol: '',
   timeframe: '',
-  sensitivity: '',
+  entrySensitivity: '',
+  exitSensitivity: '',
   direction: '',
   status: '',
   from: '',
   to: '',
+}
+
+function filterParams(filters: Filters) {
+  return {
+    exchange: filters.exchange || undefined,
+    symbol: filters.symbol || undefined,
+    timeframe: filters.timeframe || undefined,
+    entrySensitivity: filters.entrySensitivity || undefined,
+    exitSensitivity: filters.exitSensitivity || undefined,
+    direction: filters.direction || undefined,
+    status: filters.status || undefined,
+    from: filters.from ? new Date(filters.from).toISOString() : undefined,
+    to: filters.to ? new Date(filters.to).toISOString() : undefined,
+  }
+}
+
+function fmtDuration(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined || Number.isNaN(seconds) || seconds <= 0) return '—'
+  if (seconds < 60) return `${Math.round(seconds)}s`
+  const minutes = Math.floor(seconds / 60)
+  if (minutes < 60) return `${minutes}m ${Math.round(seconds % 60)}s`
+  const hours = Math.floor(minutes / 60)
+  if (hours < 24) return `${hours}h ${minutes % 60}m`
+  return `${Math.floor(hours / 24)}d ${hours % 24}h`
+}
+
+function Stat({ label, value, tone = 'neutral' }: { label: string; value: string; tone?: 'neutral' | 'bull' | 'bear' | 'warn' }) {
+  return (
+    <div className="min-w-0 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3">
+      <div className="truncate text-[10px] font-semibold uppercase tracking-[0.08em] text-slate-600">{label}</div>
+      <div
+        className={cn(
+          'mt-1 truncate font-mono text-sm tabular-nums sm:text-base',
+          tone === 'bull' ? 'text-bull' : tone === 'bear' ? 'text-bear' : tone === 'warn' ? 'text-warn' : 'text-slate-200',
+        )}
+      >
+        {value}
+      </div>
+    </div>
+  )
 }
 
 export function SignalsPage() {
@@ -57,38 +100,42 @@ export function SignalsPage() {
   const [filters, setFilters] = useState<Filters>(emptyFilters)
   const [applied, setApplied] = useState<Filters>(emptyFilters)
   const [signals, setSignals] = useState<Signal[]>([])
+  const [summary, setSummary] = useState<SignalSummary | null>(null)
   const [total, setTotal] = useState(0)
   const [offset, setOffset] = useState(0)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [loadedAt, setLoadedAt] = useState('')
+  const [registrySymbols, setRegistrySymbols] = useState<string[]>([])
 
-  const load = useCallback(
-    async (nextFilters: Filters, nextOffset: number) => {
-      setLoading(true)
-      setError('')
-      try {
-        const response = await api.signals({
-          exchange: nextFilters.exchange || undefined,
-          symbol: nextFilters.symbol || undefined,
-          timeframe: nextFilters.timeframe || undefined,
-          sensitivity: nextFilters.sensitivity || undefined,
-          direction: nextFilters.direction || undefined,
-          status: nextFilters.status || undefined,
-          from: nextFilters.from ? new Date(nextFilters.from).toISOString() : undefined,
-          to: nextFilters.to ? new Date(nextFilters.to).toISOString() : undefined,
-          limit: PAGE_SIZE,
-          offset: nextOffset,
-        })
-        setSignals(response.data ?? [])
-        setTotal(response.total)
-      } catch (err) {
-        setError(err instanceof Error ? err.message : 'Failed to load signals')
-      } finally {
-        setLoading(false)
-      }
-    },
-    [],
-  )
+  useEffect(() => {
+    api
+      .markets()
+      .then((response) => setRegistrySymbols(response.data.map((market) => market.symbol)))
+      .catch(() => {
+        // The registry is a convenience; the table still works without it.
+      })
+  }, [])
+
+  const load = useCallback(async (nextFilters: Filters, nextOffset: number) => {
+    setLoading(true)
+    setError('')
+    const params = filterParams(nextFilters)
+    try {
+      const [list, summaryResponse] = await Promise.all([
+        api.signals({ ...params, limit: PAGE_SIZE, offset: nextOffset }),
+        api.signalsSummary(params),
+      ])
+      setSignals(list.data ?? [])
+      setTotal(list.total)
+      setSummary(summaryResponse.data)
+      setLoadedAt(new Date().toISOString())
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load signals')
+    } finally {
+      setLoading(false)
+    }
+  }, [])
 
   useEffect(() => {
     void load(applied, offset)
@@ -113,13 +160,15 @@ export function SignalsPage() {
   const pages = Math.max(1, Math.ceil(total / PAGE_SIZE))
   const page = Math.floor(offset / PAGE_SIZE) + 1
 
+  const pnlToneValue = pnlTone(summary?.totalRealizedPnl ?? 0)
+
   return (
     <>
       <SectionTitle
         title="Signal history"
         subtitle="Every setup is persisted — including invalidated ones — with its full lifecycle event log."
         action={
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Badge tone="neutral">{total} signals</Badge>
             <Button variant="secondary" size="sm" onClick={() => void load(applied, offset)} loading={loading}>
               <RefreshCw className="h-3.5 w-3.5" /> Refresh
@@ -135,7 +184,7 @@ export function SignalsPage() {
               <Filter className="h-3.5 w-3.5 text-slate-500" /> Filters
             </span>
           }
-          subtitle="Filters are applied server-side against the persisted signal records."
+          subtitle="Optional filters applied server-side to both the summary and the table. All dates default to open-ended."
           action={
             activeFilterCount > 0 ? (
               <Button variant="ghost" size="sm" onClick={reset}>
@@ -146,7 +195,7 @@ export function SignalsPage() {
         />
         <CardBody>
           <form
-            className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4"
+            className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4"
             onSubmit={(event) => {
               event.preventDefault()
               apply()
@@ -164,15 +213,19 @@ export function SignalsPage() {
               </Select>
             </Field>
             <Field label="Symbol">
-              <div className="relative">
-                <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
-                <Input
-                  className="pl-9"
-                  placeholder="BTCUSDT"
-                  value={filters.symbol}
-                  onChange={(event) => setFilters({ ...filters, symbol: event.target.value.toUpperCase() })}
-                />
-              </div>
+              <Select
+                value={filters.symbol}
+                onChange={(event) => setFilters({ ...filters, symbol: event.target.value })}
+              >
+                <option value="">All symbols</option>
+                {[...new Set([...registrySymbols, ...(filters.symbol ? [filters.symbol] : [])])]
+                  .sort()
+                  .map((symbol) => (
+                    <option key={symbol} value={symbol}>
+                      {symbol}
+                    </option>
+                  ))}
+              </Select>
             </Field>
             <Field label="Timeframe">
               <Select
@@ -187,14 +240,24 @@ export function SignalsPage() {
                 ))}
               </Select>
             </Field>
-            <Field label="Sensitivity">
+            <Field label="Entry sensitivity">
               <Select
-                value={filters.sensitivity}
-                onChange={(event) => setFilters({ ...filters, sensitivity: event.target.value })}
+                value={filters.entrySensitivity}
+                onChange={(event) => setFilters({ ...filters, entrySensitivity: event.target.value })}
               >
-                <option value="">Any sensitivity</option>
+                <option value="">Any entry sensitivity</option>
                 <option value="regular">Regular</option>
                 <option value="high">High</option>
+              </Select>
+            </Field>
+            <Field label="Exit sensitivity">
+              <Select
+                value={filters.exitSensitivity}
+                onChange={(event) => setFilters({ ...filters, exitSensitivity: event.target.value })}
+              >
+                <option value="">Any exit sensitivity</option>
+                <option value="regular">Regular</option>
+                <option value="extreme">Extreme</option>
               </Select>
             </Field>
             <Field label="Direction">
@@ -220,21 +283,21 @@ export function SignalsPage() {
                 ))}
               </Select>
             </Field>
-            <Field label="From" hint="local time">
+            <Field label="From" hint="device time · optional">
               <Input
                 type="datetime-local"
                 value={filters.from}
                 onChange={(event) => setFilters({ ...filters, from: event.target.value })}
               />
             </Field>
-            <Field label="To" hint="local time">
+            <Field label="To" hint="device time · optional">
               <Input
                 type="datetime-local"
                 value={filters.to}
                 onChange={(event) => setFilters({ ...filters, to: event.target.value })}
               />
             </Field>
-            <div className="flex items-end gap-2 sm:col-span-2 lg:col-span-4">
+            <div className="flex items-end gap-2 sm:col-span-2 lg:col-span-3 xl:col-span-4">
               <Button type="submit" size="md">
                 Apply filters
               </Button>
@@ -249,6 +312,47 @@ export function SignalsPage() {
       {error && (
         <div className="rounded-xl border border-bear/25 bg-bear/[0.07] px-4 py-3 text-sm text-bear">{error}</div>
       )}
+
+      <Card>
+        <CardHeader
+          title="Filtered summary"
+          subtitle="Exactly the same dataset as the table. Open setups are excluded from completed-trade metrics."
+          action={
+            <span className="text-[11px] text-slate-500">
+              {loadedAt ? `updated ${timeAgo(loadedAt)}` : '—'}
+            </span>
+          }
+        />
+        <CardBody>
+          {summary ? (
+            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
+              <Stat label="Total signals" value={fmtNumber(summary.totalSignals, 0)} />
+              <Stat label="Confirmed entries" value={fmtNumber(summary.confirmedEntries, 0)} />
+              <Stat label="Completed trades" value={fmtNumber(summary.completed, 0)} />
+              <Stat label="Open" value={fmtNumber(summary.open, 0)} tone={summary.open > 0 ? 'warn' : 'neutral'} />
+              <Stat label="Wins" value={fmtNumber(summary.wins, 0)} tone="bull" />
+              <Stat label="Losses" value={fmtNumber(summary.losses, 0)} tone="bear" />
+              <Stat label="Win rate" value={fmtPct(summary.winRate)} />
+              <Stat
+                label="Realized PnL"
+                value={fmtSigned(summary.totalRealizedPnl)}
+                tone={pnlToneValue === 'bull' ? 'bull' : pnlToneValue === 'bear' ? 'bear' : 'neutral'}
+              />
+              <Stat label="Avg realized PnL" value={fmtSigned(summary.averageRealizedPnl)} />
+              <Stat label="Total fees" value={fmtNumber(summary.totalFees, 2)} />
+              <Stat label="Avg win" value={fmtSigned(summary.averageWin)} tone="bull" />
+              <Stat label="Avg loss" value={fmtSigned(summary.averageLoss)} tone="bear" />
+              <Stat label="Avg duration" value={fmtDuration(summary.averageDurationSec)} />
+              <Stat label="Long / short" value={`${summary.longSignals} / ${summary.shortSignals}`} />
+              <Stat label="Liquidated" value={fmtNumber(summary.liquidated, 0)} tone={summary.liquidated > 0 ? 'bear' : 'neutral'} />
+            </div>
+          ) : (
+            <div className="flex items-center justify-center gap-2 py-6 text-sm text-slate-500">
+              <Spinner /> Calculating summary…
+            </div>
+          )}
+        </CardBody>
+      </Card>
 
       <Card>
         <CardHeader
@@ -284,7 +388,7 @@ export function SignalsPage() {
             signals={signals}
             onSelect={(signal) => navigate(`/signals/${signal.id}`)}
             emptyTitle="No signals match these filters"
-            emptyDescription="Try widening the time range or clearing the exchange, direction or status filter."
+            emptyDescription="Try widening the time range or clearing the exchange, sensitivity, direction or status filter."
           />
         )}
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.05] px-4 py-3 text-[11px] text-slate-500">

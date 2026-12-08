@@ -126,7 +126,8 @@ export function SignalDetailPage() {
               {signal.direction}
             </Badge>
             <Badge tone={statusTone(signal.status)}>{titleCase(signal.status)}</Badge>
-            <Badge tone="neutral">{signal.sensitivity}</Badge>
+            <Badge tone="neutral">entry {signal.entrySensitivity}</Badge>
+            <Badge tone="neutral">exit {signal.exitSensitivity}</Badge>
           </div>
         </div>
         <div className="font-mono text-[11px] text-slate-500">{signal.id}</div>
@@ -263,6 +264,7 @@ export function SignalDetailPage() {
               <KeyValue label="Fees" value={fmtNumber(signal.fees, 2)} />
               <KeyValue label="Entry price" value={fmtPrice(signal.entryPrice)} />
               <KeyValue label="Exit price" value={fmtPrice(signal.exitPrice)} />
+              {signal.exitReason && <KeyValue label="Exit reason" value={titleCase(signal.exitReason)} />}
               <KeyValue label="Realized PnL" value={fmtSigned(signal.realizedPnl)} />
               {priceMove !== undefined && <KeyValue label="Price move" value={fmtPct(priceMove)} />}
               {signal.lastPrice !== undefined && <KeyValue label="Last price" value={fmtPrice(signal.lastPrice)} />}
@@ -330,8 +332,10 @@ export function SignalDetailPage() {
                 candle close.
               </p>
               <p>
-                <span className="font-semibold text-slate-200">Exit.</span> After the opposite extreme and an exit
-                reversal candle, the trade closed at the confirmation close.
+                <span className="font-semibold text-slate-200">Exit.</span>{' '}
+                {signal.exitSensitivity === 'extreme'
+                  ? 'With extreme exit sensitivity, the trade closed on the first opposite-extreme touch; live prices are also checked intrabar.'
+                  : 'After the opposite extreme and a reverted-colour exit candle, the trade closed at the confirmation close.'}
               </p>
             </CardBody>
           </Card>

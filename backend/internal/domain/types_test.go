@@ -7,22 +7,23 @@ import (
 
 func validLiveConfig() LiveConfig {
 	return LiveConfig{
-		Exchange:      "binance",
-		Symbol:        "BTCUSDT",
-		Timeframes:    []string{"1m", "5m", "15m"},
-		Sensitivity:   "regular",
-		RSILength:     10,
-		OpenSmoothing: 5,
-		CTMALength:    30,
-		CTMAType:      "SMA",
-		DataMode:      DataModeCandleClose,
-		UpperBand:     20,
-		UpperExtreme:  30,
-		LowerBand:     -20,
-		LowerExtreme:  -30,
-		Capital:       10000,
-		Leverage:      1,
-		FeeRate:       0.001,
+		Exchange:         "binance",
+		Symbol:           "BTCUSDT",
+		Timeframes:       []string{"1m", "5m", "15m"},
+		EntrySensitivity: "regular",
+		ExitSensitivity:  "regular",
+		RSILength:        10,
+		OpenSmoothing:    5,
+		CTMALength:       30,
+		CTMAType:         "SMA",
+		DataMode:         DataModeCandleClose,
+		UpperBand:        20,
+		UpperExtreme:     30,
+		LowerBand:        -20,
+		LowerExtreme:     -30,
+		Capital:          10000,
+		Leverage:         1,
+		FeeRate:          0.001,
 	}
 }
 
@@ -33,12 +34,27 @@ func TestLiveConfigValidation(t *testing.T) {
 	}
 
 	cfg = validLiveConfig()
-	cfg.Sensitivity = "HIGH"
+	cfg.EntrySensitivity = "HIGH"
 	if err := cfg.Validate(); err != nil {
-		t.Fatalf("sensitivity should be normalised: %v", err)
+		t.Fatalf("entry sensitivity should be normalised: %v", err)
 	}
-	if cfg.Sensitivity != SensitivityHigh {
-		t.Fatalf("sensitivity=%q want high", cfg.Sensitivity)
+	if cfg.EntrySensitivity != EntrySensitivityHigh {
+		t.Fatalf("entrySensitivity=%q want high", cfg.EntrySensitivity)
+	}
+
+	cfg = validLiveConfig()
+	cfg.ExitSensitivity = "EXTREME"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("exit sensitivity should be normalised: %v", err)
+	}
+	if cfg.ExitSensitivity != ExitSensitivityExtreme {
+		t.Fatalf("exitSensitivity=%q want extreme", cfg.ExitSensitivity)
+	}
+
+	cfg = validLiveConfig()
+	cfg.ExitSensitivity = "immediate"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("unknown exit sensitivity should be rejected")
 	}
 
 	cfg = validLiveConfig()
@@ -62,16 +78,18 @@ func TestLiveConfigValidation(t *testing.T) {
 
 func TestBacktestConfigValidation(t *testing.T) {
 	cfg := BacktestConfig{
-		InitialCapital: 10000,
-		Symbol:         "BTCUSDT",
-		Exchange:       "binance",
-		Sensitivity:    "Regular",
-		Timeframe:      "5m",
-		Leverage:       3,
-		FeeRate:        0.001,
-		CTMALength:     30,
-		RSILength:      10,
-		OpenSmoothing:  5,
+		InitialCapital:   10000,
+		Symbol:           "BTCUSDT",
+		Exchange:         "binance",
+		EntrySensitivity: "Regular",
+		ExitSensitivity:  "Regular",
+		CapitalMode:      "Compound",
+		Timeframe:        "5m",
+		Leverage:         3,
+		FeeRate:          0.001,
+		CTMALength:       30,
+		RSILength:        10,
+		OpenSmoothing:    5,
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("valid backtest config rejected: %v", err)
@@ -79,9 +97,23 @@ func TestBacktestConfigValidation(t *testing.T) {
 	if cfg.Timezone != "UTC" {
 		t.Fatalf("timezone=%q want UTC", cfg.Timezone)
 	}
-	if cfg.Sensitivity != SensitivityRegular {
-		t.Fatalf("sensitivity=%q want regular", cfg.Sensitivity)
+	if cfg.EntrySensitivity != EntrySensitivityRegular {
+		t.Fatalf("entrySensitivity=%q want regular", cfg.EntrySensitivity)
 	}
+	if cfg.CapitalMode != CapitalModeCompound {
+		t.Fatalf("capitalMode=%q want compound", cfg.CapitalMode)
+	}
+
+	cfg.CapitalMode = "independent"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("independent capital mode should validate: %v", err)
+	}
+
+	cfg.CapitalMode = "martingale"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("unknown capital mode should be rejected")
+	}
+	cfg.CapitalMode = CapitalModeCompound
 
 	cfg.Timeframe = "30m"
 	if err := cfg.Validate(); err == nil {

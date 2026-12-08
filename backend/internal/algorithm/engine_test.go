@@ -41,25 +41,30 @@ func testInput(index int, candle domain.Candle, osc float64, color, ctColor stri
 	}
 }
 
-func testConfig(sensitivity string) domain.AlgoConfig {
+func testConfig(entrySensitivity string) domain.AlgoConfig {
+	return testConfigWithExit(entrySensitivity, domain.ExitSensitivityRegular)
+}
+
+func testConfigWithExit(entrySensitivity, exitSensitivity string) domain.AlgoConfig {
 	return domain.AlgoConfig{
-		Sensitivity:   sensitivity,
-		RSILength:     10,
-		OpenSmoothing: 5,
-		CTMALength:    30,
-		CTMAType:      "SMA",
-		UpperBand:     20,
-		UpperExtreme:  30,
-		LowerBand:     -20,
-		LowerExtreme:  -30,
-		Capital:       1000,
-		Leverage:      1,
-		FeeRate:       0,
+		EntrySensitivity: entrySensitivity,
+		ExitSensitivity:  exitSensitivity,
+		RSILength:        10,
+		OpenSmoothing:    5,
+		CTMALength:       30,
+		CTMAType:         "SMA",
+		UpperBand:        20,
+		UpperExtreme:     30,
+		LowerBand:        -20,
+		LowerExtreme:     -30,
+		Capital:          1000,
+		Leverage:         1,
+		FeeRate:          0,
 	}
 }
 
 func TestShortSignalFullLifecycle(t *testing.T) {
-	engine := New(testConfig(domain.SensitivityRegular), "binance", "BTCUSDT", "1m")
+	engine := New(testConfig(domain.EntrySensitivityRegular), "binance", "BTCUSDT", "1m")
 	engine.Seed(10, "red", 100)
 
 	c0 := testCandle(0, 100, 100)
@@ -142,7 +147,7 @@ func TestShortSignalFullLifecycle(t *testing.T) {
 }
 
 func TestExitExtremeUsesOuterThresholdForRegular(t *testing.T) {
-	engine := New(testConfig(domain.SensitivityRegular), "binance", "BTCUSDT", "1m")
+	engine := New(testConfig(domain.EntrySensitivityRegular), "binance", "BTCUSDT", "1m")
 	engine.Seed(10, "red", 100)
 
 	engine.Process(testInput(0, testCandle(0, 100, 100), 25, "green", "red", 101, 100))
@@ -168,8 +173,130 @@ func TestExitExtremeUsesOuterThresholdForRegular(t *testing.T) {
 	}
 }
 
+func activeShort(t *testing.T, cfg domain.AlgoConfig) (*Engine, *domain.Signal) {
+	t.Helper()
+	engine := New(cfg, "binance", "BTCUSDT", "1m")
+	engine.Seed(10, "red", 100)
+	engine.Process(testInput(0, testCandle(0, 100, 100), 25, "green", "red", 101, 100))
+	engine.Process(testInput(1, testCandle(1, 100, 99), 24, "red", "red", 101, 99))
+	sig := engine.Current()
+	if sig == nil || sig.EntryTime == nil || sig.Status != domain.StatusActive {
+		t.Fatalf("expected an active SHORT position, got %+v", sig)
+	}
+	return engine, sig
+}
+
+func TestExtremeExitSensitivityClosesOnFirstOppositeExtremeTouch(t *testing.T) {
+	engine, sig := activeShort(t, testConfigWithExit(domain.EntrySensitivityRegular, domain.ExitSensitivityExtreme))
+
+	// A single opposite-extreme touch completes the trade on the same confirmed
+	// candle; it must not wait for a reverted-colour candle.
+	c2 := testCandle(2, 99, 98)
+	engine.Process(testInput(2, c2, -31, "red", "red", 101, 98))
+	if engine.State() != domain.StateIdle || engine.Current() != nil {
+		t.Fatalf("trade should be closed, state=%s", engine.State())
+	}
+	if sig.Status != domain.StatusCompleted {
+		t.Fatalf("status=%s want COMPLETED", sig.Status)
+	}
+	if sig.ExitTime == nil || !sig.ExitTime.Equal(c2.OpenTime) || sig.ExitPrice == nil || *sig.ExitPrice != 98 {
+		t.Fatalf("exit=%v @ %v want 98 @ %v", sig.ExitPrice, sig.ExitTime, c2.OpenTime)
+	}
+	if sig.ExitReason != "EXIT_EXTREME" {
+		t.Fatalf("exit reason=%q want EXIT_EXTREME", sig.ExitReason)
+	}
+	if sig.ExitSensitivity != domain.ExitSensitivityExtreme {
+		t.Fatalf("signal exit sensitivity=%q", sig.ExitSensitivity)
+	}
+
+	completed := 0
+	for _, ev := range sig.Events {
+		if ev.EventType == "COMPLETED" {
+			completed++
+		}
+	}
+	if completed != 1 {
+		t.Fatalf("COMPLETED events=%d want exactly 1", completed)
+	}
+}
+
+func TestEntryAndExitSensitivityAreIndependent(t *testing.T) {
+	// High entry sensitivity with the regular exit sequence.
+	cfg := testConfigWithExit(domain.EntrySensitivityHigh, domain.ExitSensitivityRegular)
+	engine := New(cfg, "binance", "BTCUSDT", "1m")
+	engine.Seed(15, "green", 100)
+	engine.Process(testInput(0, testCandle(0, 100, 100), 30.5, "green", "red", 101, 100))
+	if engine.Current() == nil || engine.Current().Direction != domain.Short {
+		t.Fatal("expected a high-sensitivity SHORT setup")
+	}
+	engine.Process(testInput(1, testCandle(1, 100, 99), 29, "red", "red", 101, 99))
+	sig := engine.Current()
+	if sig.EntryTime == nil {
+		t.Fatal("expected entry confirmation")
+	}
+	if sig.EntrySensitivity != domain.EntrySensitivityHigh || sig.ExitSensitivity != domain.ExitSensitivityRegular {
+		t.Fatalf("sensitivities entry=%q exit=%q", sig.EntrySensitivity, sig.ExitSensitivity)
+	}
+
+	// Regular exit: reaching the lower extreme is not enough on this candle.
+	c2 := testCandle(2, 99, 98)
+	engine.Process(testInput(2, c2, -31, "red", "red", 101, 98))
+	if sig.ExitTime != nil {
+		t.Fatal("regular exit must wait for a reverted-colour candle")
+	}
+	// A red candle is the expected exit colour for a SHORT, so the next red
+	// closed candle completes the trade.
+	c3 := testCandle(3, 98, 97)
+	engine.Process(testInput(3, c3, -32, "red", "red", 101, 97))
+	if sig.ExitTime == nil || !sig.ExitTime.Equal(c3.OpenTime) {
+		t.Fatalf("regular exit time=%v want %v", sig.ExitTime, c3.OpenTime)
+	}
+	if sig.ExitReason != "EXIT_REVERSAL" {
+		t.Fatalf("exit reason=%q want EXIT_REVERSAL", sig.ExitReason)
+	}
+}
+
+func TestExitAtPriceIsIdempotent(t *testing.T) {
+	engine, sig := activeShort(t, testConfigWithExit(domain.EntrySensitivityRegular, domain.ExitSensitivityExtreme))
+	in := testInput(2, testCandle(2, 99, 98), -31, "red", "red", 101, 98)
+	at := time.Date(2025, 1, 1, 1, 2, 30, 0, time.UTC)
+
+	if !engine.ExitAtPrice(in, 90, at, "EXIT_EXTREME") {
+		t.Fatal("first intrabar exit should close the trade")
+	}
+	if engine.ExitAtPrice(in, 90, at, "EXIT_EXTREME") {
+		t.Fatal("repeated intrabar exit must be ignored")
+	}
+	if sig.ExitTime == nil || !sig.ExitTime.Equal(at) || sig.ExitPrice == nil || *sig.ExitPrice != 90 {
+		t.Fatalf("exit=%v @ %v want 90 @ %v", sig.ExitPrice, sig.ExitTime, at)
+	}
+	completed := 0
+	for _, ev := range sig.Events {
+		if ev.EventType == "COMPLETED" {
+			completed++
+		}
+	}
+	if completed != 1 {
+		t.Fatalf("COMPLETED events=%d want exactly 1", completed)
+	}
+	wantQty := 1000.0 / 99.0
+	if sig.RealizedPnL == nil || math.Abs(*sig.RealizedPnL-(99-90)*wantQty) > 1e-9 {
+		t.Fatalf("realized pnl=%v want %v", sig.RealizedPnL, (99-90)*wantQty)
+	}
+}
+
+func TestExitAtPriceIgnoredBeforeEntry(t *testing.T) {
+	engine := New(testConfig(domain.EntrySensitivityRegular), "binance", "BTCUSDT", "1m")
+	engine.Seed(10, "red", 100)
+	engine.Process(testInput(0, testCandle(0, 100, 100), 25, "green", "red", 101, 100))
+	in := testInput(1, testCandle(1, 100, 99), 24, "red", "red", 101, 99)
+	if engine.ExitAtPrice(in, 99, time.Now(), "EXIT_EXTREME") {
+		t.Fatal("there is no active trade to exit")
+	}
+}
+
 func TestOppositeExtremeInvalidatesBeforeConfirmation(t *testing.T) {
-	engine := New(testConfig(domain.SensitivityRegular), "binance", "BTCUSDT", "1m")
+	engine := New(testConfig(domain.EntrySensitivityRegular), "binance", "BTCUSDT", "1m")
 	engine.Seed(10, "red", 100)
 
 	engine.Process(testInput(0, testCandle(0, 100, 100), 25, "green", "red", 101, 100))
@@ -195,7 +322,7 @@ func TestOppositeExtremeInvalidatesBeforeConfirmation(t *testing.T) {
 }
 
 func TestEntryRequiresConfirmation(t *testing.T) {
-	engine := New(testConfig(domain.SensitivityRegular), "binance", "BTCUSDT", "1m")
+	engine := New(testConfig(domain.EntrySensitivityRegular), "binance", "BTCUSDT", "1m")
 	engine.Seed(10, "red", 100)
 
 	engine.Process(testInput(0, testCandle(0, 100, 100), 25, "green", "red", 101, 100))
@@ -218,14 +345,14 @@ func TestEntryRequiresConfirmation(t *testing.T) {
 }
 
 func TestRegularSensitivityRequiresEnteringBand(t *testing.T) {
-	engine := New(testConfig(domain.SensitivityRegular), "binance", "BTCUSDT", "1m")
+	engine := New(testConfig(domain.EntrySensitivityRegular), "binance", "BTCUSDT", "1m")
 	engine.Seed(19, "red", 100)
 	engine.Process(testInput(0, testCandle(0, 100, 100), 31, "red", "red", 101, 100))
 	if engine.Current() != nil {
 		t.Fatal("a jump straight through the regular band must not create a setup")
 	}
 
-	engine = New(testConfig(domain.SensitivityRegular), "binance", "BTCUSDT", "1m")
+	engine = New(testConfig(domain.EntrySensitivityRegular), "binance", "BTCUSDT", "1m")
 	engine.Seed(15, "red", 100)
 	engine.Process(testInput(0, testCandle(0, 100, 100), 20, "green", "red", 101, 100))
 	if engine.Current() == nil || engine.Current().Direction != domain.Short {
@@ -234,7 +361,7 @@ func TestRegularSensitivityRequiresEnteringBand(t *testing.T) {
 }
 
 func TestHighSensitivityRequiresCrossBeyondExtreme(t *testing.T) {
-	engine := New(testConfig(domain.SensitivityHigh), "binance", "BTCUSDT", "1m")
+	engine := New(testConfig(domain.EntrySensitivityHigh), "binance", "BTCUSDT", "1m")
 	engine.Seed(15, "red", 100)
 	engine.Process(testInput(0, testCandle(0, 100, 100), 30, "green", "red", 101, 100))
 	if engine.Current() != nil {
@@ -247,7 +374,7 @@ func TestHighSensitivityRequiresCrossBeyondExtreme(t *testing.T) {
 }
 
 func TestHighSensitivityNegativeCross(t *testing.T) {
-	engine := New(testConfig(domain.SensitivityHigh), "binance", "BTCUSDT", "1m")
+	engine := New(testConfig(domain.EntrySensitivityHigh), "binance", "BTCUSDT", "1m")
 	engine.Seed(-15, "green", 100)
 	engine.Process(testInput(0, testCandle(0, 100, 100), -30, "green", "green", 99, 100))
 	if engine.Current() != nil {
@@ -260,7 +387,7 @@ func TestHighSensitivityNegativeCross(t *testing.T) {
 }
 
 func TestNotReadyInputIsIgnored(t *testing.T) {
-	engine := New(testConfig(domain.SensitivityRegular), "binance", "BTCUSDT", "1m")
+	engine := New(testConfig(domain.EntrySensitivityRegular), "binance", "BTCUSDT", "1m")
 	engine.Seed(10, "red", 100)
 	in := testInput(0, testCandle(0, 100, 100), 25, "red", "red", 101, 100)
 	in.Ready = false
@@ -271,7 +398,7 @@ func TestNotReadyInputIsIgnored(t *testing.T) {
 }
 
 func TestConfigFingerprintTracksAlgorithmInputs(t *testing.T) {
-	base := testConfig(domain.SensitivityRegular)
+	base := testConfig(domain.EntrySensitivityRegular)
 	a := ConfigFingerprint(base)
 	base.RSILength++
 	if a == ConfigFingerprint(base) {
@@ -280,7 +407,7 @@ func TestConfigFingerprintTracksAlgorithmInputs(t *testing.T) {
 }
 
 func TestPruneKeepsActiveSignal(t *testing.T) {
-	engine := New(testConfig(domain.SensitivityRegular), "binance", "BTCUSDT", "1m")
+	engine := New(testConfig(domain.EntrySensitivityRegular), "binance", "BTCUSDT", "1m")
 	engine.Seed(10, "red", 100)
 	engine.Process(testInput(0, testCandle(0, 100, 100), 25, "green", "red", 101, 100))
 	if len(engine.Signals()) != 1 {

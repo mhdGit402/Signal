@@ -34,30 +34,58 @@ type ExitPending struct {
 }
 
 type Snapshot struct {
-	Exchange         string             `json:"exchange"`
-	Symbol           string             `json:"symbol"`
-	Timeframe        string             `json:"timeframe"`
-	Price            float64            `json:"price"`
-	Change24hPct     float64            `json:"change24hPct"`
-	High24h          float64            `json:"high24h"`
-	Low24h           float64            `json:"low24h"`
-	Volume24h        float64            `json:"volume24h"`
-	MarketTime       time.Time          `json:"marketTime"`
-	LastClosedCandle *domain.Candle     `json:"lastClosedCandle,omitempty"`
-	OpenCandle       *domain.Candle     `json:"openCandle,omitempty"`
-	Indicators       IndicatorSnapshot  `json:"indicators"`
-	State            domain.SignalState `json:"state"`
-	Direction        string             `json:"direction,omitempty"`
-	Current          *domain.Signal     `json:"current,omitempty"`
-	Active           *domain.Signal     `json:"active,omitempty"`
-	RecentSignals    []domain.Signal    `json:"recentSignals"`
-	ExitPending      *ExitPending       `json:"exitPending,omitempty"`
-	Error            string             `json:"error,omitempty"`
-	UpdatedAt        time.Time          `json:"updatedAt"`
+	Exchange         string                     `json:"exchange"`
+	Symbol           string                     `json:"symbol"`
+	Timeframe        string                     `json:"timeframe"`
+	Price            float64                    `json:"price"`
+	Change24hPct     float64                    `json:"change24hPct"`
+	High24h          float64                    `json:"high24h"`
+	Low24h           float64                    `json:"low24h"`
+	Volume24h        float64                    `json:"volume24h"`
+	MarketTime       time.Time                  `json:"marketTime"`
+	Market           domain.MarketPriceSnapshot `json:"market"`
+	MarketStale      bool                       `json:"marketStale"`
+	UpdateID         string                     `json:"updateId"`
+	LastClosedCandle *domain.Candle             `json:"lastClosedCandle,omitempty"`
+	OpenCandle       *domain.Candle             `json:"openCandle,omitempty"`
+	Indicators       IndicatorSnapshot          `json:"indicators"`
+	State            domain.SignalState         `json:"state"`
+	Direction        string                     `json:"direction,omitempty"`
+	Current          *domain.Signal             `json:"current,omitempty"`
+	Active           *domain.Signal             `json:"active,omitempty"`
+	RecentSignals    []domain.Signal            `json:"recentSignals"`
+	ExitPending      *ExitPending               `json:"exitPending,omitempty"`
+	Error            string                     `json:"error,omitempty"`
+	UpdatedAt        time.Time                  `json:"updatedAt"`
 }
 
 type streamTask struct {
 	exchange  string
 	symbol    string
 	timeframe string
+}
+
+// RefreshStreamResult reports the outcome of one stream within a manual refresh
+// cycle. All streams in a report share the same UpdateID.
+type RefreshStreamResult struct {
+	Exchange   string    `json:"exchange"`
+	Symbol     string    `json:"symbol"`
+	Timeframe  string    `json:"timeframe"`
+	Price      float64   `json:"price"`
+	UpdateID   string    `json:"updateId"`
+	MarketTime time.Time `json:"marketTime"`
+	Error      string    `json:"error,omitempty"`
+}
+
+// RefreshReport is returned by a full application-wide refresh. It records the
+// single refresh cycle id, timing, per-stream results and snapshots so the
+// frontend can replace all sections from one consistent cycle.
+type RefreshReport struct {
+	UpdateID      string                `json:"updateId"`
+	StartedAt     time.Time             `json:"startedAt"`
+	CompletedAt   time.Time             `json:"completedAt"`
+	DurationMs    int64                 `json:"durationMs"`
+	Streams       []RefreshStreamResult `json:"streams"`
+	Errors        []string              `json:"errors"`
+	SnapshotCount int                   `json:"snapshotCount"`
 }

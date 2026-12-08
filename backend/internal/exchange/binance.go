@@ -13,6 +13,7 @@ import (
 
 type Binance struct {
 	client *httpClient
+	wsBase string
 	log    *slog.Logger
 
 	tickerMu   sync.Mutex
@@ -20,13 +21,17 @@ type Binance struct {
 	tickerData map[string]domain.Ticker
 }
 
-func NewBinance(baseURL string, timeout time.Duration, log *slog.Logger) *Binance {
+func NewBinance(baseURL, wsURL string, timeout time.Duration, log *slog.Logger) *Binance {
 	baseURLs := []string{baseURL}
 	if baseURL == "https://api.binance.com" {
 		baseURLs = append(baseURLs, "https://data-api.binance.vision", "https://api1.binance.com")
 	}
+	if wsURL == "" {
+		wsURL = "wss://stream.binance.com:9443"
+	}
 	return &Binance{
 		client:     newHTTPClient("binance", baseURLs, 120*time.Millisecond, timeout, log),
+		wsBase:     wsURL,
 		log:        log.With("exchange", "binance"),
 		tickerData: map[string]domain.Ticker{},
 	}

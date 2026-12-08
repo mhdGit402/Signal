@@ -137,39 +137,41 @@ func (e *Engine) detectSetup(in Input) *domain.Signal {
 	candle := in.Candle
 	now := time.Now().UTC()
 	sig := &domain.Signal{
-		Exchange:      e.exchange,
-		Symbol:        e.symbol,
-		Timeframe:     e.timeframe,
-		Sensitivity:   e.cfg.Sensitivity,
-		Direction:     direction,
-		Status:        domain.StatusExtremeDetected,
-		State:         domain.StateExtremeDetected,
-		ExtremeZone:   domain.Zone(zone),
-		ExtremeValue:  in.HARSIClose,
-		ExtremeTime:   candle.OpenTime.UTC(),
-		ExtremeCandle: &candle,
-		Leverage:      e.cfg.Leverage,
-		Capital:       e.cfg.Capital,
-		RSILength:     e.cfg.RSILength,
-		OpenSmoothing: e.cfg.OpenSmoothing,
-		CTMALength:    e.cfg.CTMALength,
-		UpperBand:     e.cfg.UpperBand,
-		UpperExtreme:  e.cfg.UpperExtreme,
-		LowerBand:     e.cfg.LowerBand,
-		LowerExtreme:  e.cfg.LowerExtreme,
-		ConfigHash:    ConfigFingerprint(e.cfg),
+		Exchange:         e.exchange,
+		Symbol:           e.symbol,
+		Timeframe:        e.timeframe,
+		EntrySensitivity: e.cfg.EntrySensitivity,
+		ExitSensitivity:  e.cfg.ExitSensitivity,
+		Direction:        direction,
+		Status:           domain.StatusExtremeDetected,
+		State:            domain.StateExtremeDetected,
+		ExtremeZone:      domain.Zone(zone),
+		ExtremeValue:     in.HARSIClose,
+		ExtremeTime:      candle.OpenTime.UTC(),
+		ExtremeCandle:    &candle,
+		Leverage:         e.cfg.Leverage,
+		Capital:          e.cfg.Capital,
+		RSILength:        e.cfg.RSILength,
+		OpenSmoothing:    e.cfg.OpenSmoothing,
+		CTMALength:       e.cfg.CTMALength,
+		UpperBand:        e.cfg.UpperBand,
+		UpperExtreme:     e.cfg.UpperExtreme,
+		LowerBand:        e.cfg.LowerBand,
+		LowerExtreme:     e.cfg.LowerExtreme,
+		ConfigHash:       ConfigFingerprint(e.cfg),
 		ConfigSnapshot: map[string]any{
-			"sensitivity":   e.cfg.Sensitivity,
-			"rsiLength":     e.cfg.RSILength,
-			"openSmoothing": e.cfg.OpenSmoothing,
-			"ctMaLength":    e.cfg.CTMALength,
-			"upperBand":     e.cfg.UpperBand,
-			"upperExtreme":  e.cfg.UpperExtreme,
-			"lowerBand":     e.cfg.LowerBand,
-			"lowerExtreme":  e.cfg.LowerExtreme,
-			"capital":       e.cfg.Capital,
-			"leverage":      e.cfg.Leverage,
-			"feeRate":       e.cfg.FeeRate,
+			"entrySensitivity": e.cfg.EntrySensitivity,
+			"exitSensitivity":  e.cfg.ExitSensitivity,
+			"rsiLength":        e.cfg.RSILength,
+			"openSmoothing":    e.cfg.OpenSmoothing,
+			"ctMaLength":       e.cfg.CTMALength,
+			"upperBand":        e.cfg.UpperBand,
+			"upperExtreme":     e.cfg.UpperExtreme,
+			"lowerBand":        e.cfg.LowerBand,
+			"lowerExtreme":     e.cfg.LowerExtreme,
+			"capital":          e.cfg.Capital,
+			"leverage":         e.cfg.Leverage,
+			"feeRate":          e.cfg.FeeRate,
 		},
 		CreatedAt: now,
 		UpdatedAt: now,
@@ -270,7 +272,27 @@ func (e *Engine) processWaitingExit(in Input) {
 		e.state = domain.StateIdle
 		return
 	}
-	// The first phase is waiting for the opposite extreme zone.
+
+	// Extreme exit sensitivity: complete on the very first opposite-extreme
+	// touch. On confirmed candles this is the candle whose oscillator touches
+	// the extreme; the live manager additionally triggers the same rule on the
+	// provisional intrabar oscillator before the candle closes.
+	if e.cfg.ExitSensitivity == domain.ExitSensitivityExtreme {
+		if sig.ExitExtremeTime == nil && e.exitExtremeReached(sig, in.HARSIClose) {
+			t := in.Candle.OpenTime.UTC()
+			v := in.HARSIClose
+			sig.ExitExtremeTime = &t
+			sig.ExitExtremeValue = &v
+			e.emit(sig, "EXIT_EXTREME_DETECTED", domain.StateWaitingExitExtreme, domain.StateWaitingExitExtreme, in,
+				in.Candle.Close, in.HARSIClose, "opposite extreme reached; extreme exit sensitivity closes immediately", nil)
+			e.closeTrade(sig, in, in.Candle.Close, t, &in.Candle, "EXIT_EXTREME",
+				domain.StateWaitingExitExtreme, in.Candle.OpenTime.UTC())
+		}
+		return
+	}
+
+	// Regular exit sensitivity: wait for the opposite extreme, then wait for the
+	// first reverted-colour candle sequence to close.
 	if sig.ExitExtremeTime == nil {
 		if e.exitExtremeReached(sig, in.HARSIClose) {
 			t := in.Candle.OpenTime.UTC()
@@ -297,14 +319,54 @@ func (e *Engine) processWaitingExit(in Input) {
 	e.emit(sig, "EXIT_REVERSAL_DETECTED", domain.StateWaitingExitExtreme, domain.StateExitReversalDetected, in,
 		in.Candle.Close, in.HARSIClose, "exit reversal candle closed", map[string]any{"color": in.HARSIColor})
 
-	exitPrice := in.Candle.Close
-	sig.ExitTime = &exitTime
-	sig.ExitPrice = &exitPrice
-	sig.ExitCandle = &exitCandle
-	e.completeTrade(sig, in)
+	e.closeTrade(sig, in, in.Candle.Close, exitTime, &exitCandle, "EXIT_REVERSAL",
+		domain.StateExitReversalDetected, exitTime)
 }
 
-func (e *Engine) completeTrade(sig *domain.Signal, in Input) {
+// ExitAtPrice completes the currently active trade at the supplied price. It is
+// used by the live manager for intrabar extreme exits. The method is idempotent:
+// repeated calls after the first successful exit are ignored, which guarantees
+// exactly-once trade closure across duplicate/out-of-order market events.
+func (e *Engine) ExitAtPrice(in Input, price float64, at time.Time, reason string) bool {
+	sig := e.current
+	if sig == nil || sig.ExitTime != nil || sig.EntryPrice == nil || price <= 0 {
+		return false
+	}
+	switch e.state {
+	case domain.StateWaitingExitExtreme, domain.StateEntryConfirmed, domain.StateExitReversalDetected:
+	default:
+		return false
+	}
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	sig.ExitExtremeTime = timePtr(at)
+	sig.ExitExtremeValue = floatPtr(in.HARSIClose)
+	if sig.ExitReason == "" {
+		sig.ExitReason = reason
+	}
+	e.emit(sig, "EXIT_EXTREME_DETECTED", e.state, domain.StateWaitingExitExtreme,
+		in, price, in.HARSIClose, "opposite extreme reached on real-time price; closing trade immediately",
+		map[string]any{"reason": reason, "source": "realtime"})
+	exitCandle := in.Candle
+	e.closeTrade(sig, in, price, at, &exitCandle, reason, domain.StateWaitingExitExtreme, at)
+	return true
+}
+
+// ExitExtremeReached reports whether the supplied oscillator value has reached
+// the opposite exit extreme for the active trade.
+func (e *Engine) ExitExtremeReached(sig *domain.Signal, oscillator float64) bool {
+	return e.exitExtremeReached(sig, oscillator)
+}
+
+func (e *Engine) closeTrade(sig *domain.Signal, in Input, exitPrice float64, exitTime time.Time,
+	exitCandle *domain.Candle, reason string, from domain.SignalState, eventTime time.Time) {
+	if exitTime.IsZero() {
+		exitTime = time.Now().UTC()
+	}
+	if eventTime.IsZero() {
+		eventTime = exitTime
+	}
 	entryPrice := 0.0
 	if sig.EntryPrice != nil {
 		entryPrice = *sig.EntryPrice
@@ -313,7 +375,6 @@ func (e *Engine) completeTrade(sig *domain.Signal, in Input) {
 	if sig.Quantity != nil {
 		quantity = *sig.Quantity
 	}
-	exitPrice := in.Candle.Close
 	gross := sig.Direction.Sign() * (exitPrice - entryPrice) * quantity
 	entryNotional := entryPrice * quantity
 	exitNotional := exitPrice * quantity
@@ -334,22 +395,30 @@ func (e *Engine) completeTrade(sig *domain.Signal, in Input) {
 	if capital > 0 {
 		pnlPct = net / capital * 100
 	}
-	sig.RealizedPnL = &net
-	sig.PnLPct = &pnlPct
-	sig.Fees = &fees
-	sig.LastPrice = &exitPrice
+	sig.ExitTime = timePtr(exitTime)
+	sig.ExitPrice = floatPtr(exitPrice)
+	sig.ExitCandle = exitCandle
+	sig.ExitReason = reason
+	sig.RealizedPnL = floatPtr(net)
+	sig.PnLPct = floatPtr(pnlPct)
+	sig.Fees = floatPtr(fees)
+	sig.LastPrice = floatPtr(exitPrice)
 	sig.UnrealizedPnL = 0
 
-	e.emit(sig, "COMPLETED", domain.StateExitReversalDetected, domain.StateCompleted, in,
+	e.emitAt(sig, "COMPLETED", from, domain.StateCompleted, eventTime,
 		exitPrice, in.HARSIClose, "trade completed",
 		map[string]any{
 			"entryPrice": entryPrice, "exitPrice": exitPrice, "grossPnl": gross, "netPnl": net,
-			"fees": fees, "finalCapital": finalCapital, "pnlPct": pnlPct,
+			"fees": fees, "finalCapital": finalCapital, "pnlPct": pnlPct, "exitReason": reason,
+			"exitSensitivity": e.cfg.ExitSensitivity,
 		})
 
 	e.state = domain.StateIdle
 	e.current = nil
 }
+
+func timePtr(t time.Time) *time.Time { return &t }
+func floatPtr(v float64) *float64    { return &v }
 
 func (e *Engine) invalidate(sig *domain.Signal, in Input, reason, message string) {
 	sig.InvalidationReason = reason
@@ -363,7 +432,7 @@ func (e *Engine) crossedPositive(curr float64) bool {
 	if !e.hasPrevOsc {
 		return false
 	}
-	if e.cfg.Sensitivity == domain.SensitivityHigh {
+	if e.cfg.EntrySensitivity == domain.EntrySensitivityHigh {
 		return e.prevOsc <= e.cfg.UpperExtreme && curr > e.cfg.UpperExtreme
 	}
 	return e.prevOsc < e.cfg.UpperBand && curr >= e.cfg.UpperBand && curr <= e.cfg.UpperExtreme
@@ -373,7 +442,7 @@ func (e *Engine) crossedNegative(curr float64) bool {
 	if !e.hasPrevOsc {
 		return false
 	}
-	if e.cfg.Sensitivity == domain.SensitivityHigh {
+	if e.cfg.EntrySensitivity == domain.EntrySensitivityHigh {
 		return e.prevOsc >= e.cfg.LowerExtreme && curr < e.cfg.LowerExtreme
 	}
 	return e.prevOsc > e.cfg.LowerBand && curr <= e.cfg.LowerBand && curr >= e.cfg.LowerExtreme
@@ -420,14 +489,19 @@ func (e *Engine) entryConfirmed(sig *domain.Signal, in Input) bool {
 // ConfigFingerprint isolates persisted live signals produced by different
 // algorithm configurations. Changing settings never rewrites old signal rows.
 func ConfigFingerprint(cfg domain.AlgoConfig) string {
-	raw := fmt.Sprintf("%s|%d|%d|%d|%s|%.4f|%.4f|%.4f|%.4f|%.4f|%.4f|%.4f",
-		cfg.Sensitivity, cfg.RSILength, cfg.OpenSmoothing, cfg.CTMALength, cfg.CTMAType,
+	raw := fmt.Sprintf("%s|%s|%d|%d|%d|%s|%.4f|%.4f|%.4f|%.4f|%.4f|%.4f|%.4f",
+		cfg.EntrySensitivity, cfg.ExitSensitivity, cfg.RSILength, cfg.OpenSmoothing, cfg.CTMALength, cfg.CTMAType,
 		cfg.UpperBand, cfg.UpperExtreme, cfg.LowerBand, cfg.LowerExtreme, cfg.Capital, cfg.Leverage, cfg.FeeRate)
 	sum := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(sum[:8])
 }
 
 func (e *Engine) emit(sig *domain.Signal, eventType string, from, to domain.SignalState, in Input,
+	price, oscillator float64, message string, payload map[string]any) {
+	e.emitAt(sig, eventType, from, to, in.Candle.OpenTime.UTC(), price, oscillator, message, payload)
+}
+
+func (e *Engine) emitAt(sig *domain.Signal, eventType string, from, to domain.SignalState, candleTime time.Time,
 	price, oscillator float64, message string, payload map[string]any) {
 	sig.State = to
 	sig.Status = statusForState(to)
@@ -438,7 +512,7 @@ func (e *Engine) emit(sig *domain.Signal, eventType string, from, to domain.Sign
 		EventType:       eventType,
 		FromState:       string(from),
 		ToState:         string(to),
-		CandleTime:      in.Candle.OpenTime.UTC(),
+		CandleTime:      candleTime,
 		Price:           &priceCopy,
 		OscillatorValue: &oscCopy,
 		Message:         message,

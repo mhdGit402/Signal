@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -29,20 +30,24 @@ type persistedSignal struct {
 }
 
 type streamRuntime struct {
-	mu            sync.Mutex
-	running       bool
-	lastRun       time.Time
-	snapshot      Snapshot
-	initialized   bool
-	cfgHash       string
-	engine        *algorithm.Engine
-	inds          *strategy.IndicatorSet
-	lastClosed    time.Time
-	lastCandle    *domain.Candle
-	openCandle    *domain.Candle
-	lastSnap      strategy.Snapshot
-	persisted     map[string]persistedSignal
-	lastStateSave time.Time
+	mu              sync.Mutex // guards engine, indicators, candles and snapshot
+	runMu           sync.Mutex // serialises full sync cycles for this stream
+	lastRun         time.Time
+	snapshot        Snapshot
+	initialized     bool
+	cfgHash         string
+	exitSensitivity string
+	engine          *algorithm.Engine
+	inds            *strategy.IndicatorSet
+	lastClosed      time.Time
+	lastCandle      *domain.Candle
+	openCandle      *domain.Candle
+	lastSnap        strategy.Snapshot
+	persisted       map[string]persistedSignal
+	lastStateSave   time.Time
+	lastEvalSave    time.Time
+	lastPublish     time.Time
+	pending         []domain.Candle
 }
 
 type Manager struct {
@@ -61,6 +66,14 @@ type Manager struct {
 	catalogAt time.Time
 	streams   map[string]*streamRuntime
 
+	market       *MarketStore
+	workers      map[string]context.CancelFunc
+	marketSaveAt map[string]time.Time
+
+	refreshMu       sync.Mutex
+	refreshInFlight chan struct{}
+	lastRefresh     *RefreshReport
+
 	reloadCh chan struct{}
 	sem      chan struct{}
 	wg       sync.WaitGroup
@@ -68,20 +81,24 @@ type Manager struct {
 
 func New(cfg config.Config, st *store.Store, registry *exchange.Registry, hub *ws.Hub, log *slog.Logger) *Manager {
 	m := &Manager{
-		cfg:      cfg,
-		store:    st,
-		registry: registry,
-		hub:      hub,
-		log:      log.With("component", "live"),
-		streams:  map[string]*streamRuntime{},
-		reloadCh: make(chan struct{}, 1),
-		sem:      make(chan struct{}, 8),
+		cfg:          cfg,
+		store:        st,
+		registry:     registry,
+		hub:          hub,
+		log:          log.With("component", "live"),
+		streams:      map[string]*streamRuntime{},
+		market:       NewMarketStore(cfg.MarketStaleAfter),
+		workers:      map[string]context.CancelFunc{},
+		marketSaveAt: map[string]time.Time{},
+		reloadCh:     make(chan struct{}, 1),
+		sem:          make(chan struct{}, 8),
 	}
 	hub.SetInitialSnapshot(m.initialSnapshots)
 	return m
 }
 
 func (m *Manager) Start(ctx context.Context) {
+	m.restoreMarket(ctx)
 	m.reloadConfig(ctx)
 	m.loadCatalog(ctx)
 	m.dispatch(ctx)
@@ -125,6 +142,15 @@ func (m *Manager) Reload() {
 	}
 }
 
+func (m *Manager) restoreMarket(ctx context.Context) {
+	rows, err := m.store.LoadMarketPrices(ctx)
+	if err != nil {
+		m.log.Warn("restore market prices failed", "error", err)
+		return
+	}
+	m.market.restore(rows)
+}
+
 func (m *Manager) reloadConfig(ctx context.Context) {
 	cfg, err := m.store.GetLiveConfig(ctx)
 	if err != nil {
@@ -160,6 +186,13 @@ func (m *Manager) loadCatalog(ctx context.Context) {
 	m.mu.Unlock()
 }
 
+type workerSpec struct {
+	exchange   string
+	symbol     string
+	timeframes []string
+	key        string
+}
+
 func (m *Manager) dispatch(ctx context.Context) {
 	m.mu.RLock()
 	cfg, hasConfig := m.liveCfg, m.hasConfig
@@ -169,21 +202,206 @@ func (m *Manager) dispatch(ctx context.Context) {
 	if !hasConfig {
 		return
 	}
+
+	specs := map[string]workerSpec{}
 	for _, ex := range exchanges {
 		if !ex.Enabled {
 			continue
 		}
-		if _, ok := m.registry.Get(ex.Code); !ok {
+		adapter, ok := m.registry.Get(ex.Code)
+		if !ok {
 			continue
 		}
+		_, streamable := adapter.(exchange.StreamAdapter)
 		for _, pair := range pairs {
 			if !pair.Enabled {
 				continue
+			}
+			if streamable {
+				key := ex.Code + "|" + pair.Symbol + "|" + strings.Join(cfg.Timeframes, ",")
+				specs[key] = workerSpec{exchange: ex.Code, symbol: pair.Symbol, timeframes: append([]string(nil), cfg.Timeframes...), key: key}
 			}
 			for _, tf := range cfg.Timeframes {
 				m.maybeRun(ctx, streamTask{exchange: ex.Code, symbol: pair.Symbol, timeframe: tf})
 			}
 		}
+	}
+	m.reconcileWorkers(ctx, specs)
+}
+
+type workerStart struct {
+	spec   workerSpec
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+func (m *Manager) reconcileWorkers(ctx context.Context, specs map[string]workerSpec) {
+	var started []workerStart
+	m.mu.Lock()
+	for key, cancel := range m.workers {
+		if _, ok := specs[key]; !ok {
+			cancel()
+			delete(m.workers, key)
+		}
+	}
+	for key, spec := range specs {
+		if _, ok := m.workers[key]; ok {
+			continue
+		}
+		workerCtx, cancel := context.WithCancel(ctx)
+		m.workers[key] = cancel
+		started = append(started, workerStart{spec: spec, ctx: workerCtx, cancel: cancel})
+	}
+	m.mu.Unlock()
+	for _, item := range started {
+		item := item
+		m.wg.Add(1)
+		go func() {
+			defer m.wg.Done()
+			defer func() {
+				m.mu.Lock()
+				delete(m.workers, item.spec.key)
+				m.mu.Unlock()
+				item.cancel()
+			}()
+			m.runWorker(item.ctx, item.spec)
+		}()
+	}
+}
+
+func (m *Manager) runWorker(ctx context.Context, spec workerSpec) {
+	adapter, ok := m.registry.Get(spec.exchange)
+	if !ok {
+		return
+	}
+	streamer, ok := adapter.(exchange.StreamAdapter)
+	if !ok {
+		return
+	}
+	backoff := 2 * time.Second
+	attempt := 0
+	for ctx.Err() == nil {
+		attempt++
+		m.markConnection(spec.exchange, spec.symbol, false, "connecting")
+		m.log.Info("opening market websocket", "exchange", spec.exchange, "symbol", spec.symbol,
+			"timeframes", strings.Join(spec.timeframes, ","), "attempt", attempt)
+		err := streamer.Stream(ctx, spec.symbol, spec.timeframes, func(ev exchange.MarketEvent) {
+			m.handleMarketEvent(ctx, ev)
+		})
+		if ctx.Err() != nil {
+			return
+		}
+		m.markConnection(spec.exchange, spec.symbol, false, "reconnecting")
+		m.log.Warn("market websocket disconnected", "exchange", spec.exchange, "symbol", spec.symbol,
+			"error", err, "retry_in", backoff)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		if backoff < 30*time.Second {
+			backoff *= 2
+		}
+	}
+}
+
+func (m *Manager) markConnection(exchangeCode, symbol string, connected bool, status string) {
+	m.market.SetConnection(exchangeCode, symbol, connected, status)
+}
+
+func (m *Manager) handleMarketEvent(ctx context.Context, ev exchange.MarketEvent) {
+	if ev.Exchange == "" || ev.Symbol == "" {
+		return
+	}
+	switch ev.Kind {
+	case "price":
+		if _, changed := m.market.ApplyPrice(ev.Exchange, ev.Symbol, ev.Price, ev.EventTime, "websocket"); changed {
+			m.maybePersistMarket(ev.Exchange, ev.Symbol, false)
+			m.evaluateSymbol(ctx, ev.Exchange, ev.Symbol)
+		}
+	case "kline":
+		if ev.Candle == nil {
+			return
+		}
+		if ev.Price > 0 {
+			m.market.ApplyPrice(ev.Exchange, ev.Symbol, ev.Price, ev.EventTime, "websocket-kline")
+		}
+		m.market.SetConnection(ev.Exchange, ev.Symbol, true, "live")
+		m.maybePersistMarket(ev.Exchange, ev.Symbol, false)
+		if ev.Candle.Closed {
+			m.applyClosedCandle(ctx, streamTask{exchange: ev.Exchange, symbol: ev.Symbol, timeframe: ev.Timeframe}, *ev.Candle)
+		} else {
+			m.updateOpenCandle(ev.Exchange, ev.Symbol, ev.Timeframe, *ev.Candle)
+		}
+		m.evaluateSymbol(ctx, ev.Exchange, ev.Symbol)
+	}
+}
+
+func (m *Manager) updateOpenCandle(exchangeCode, symbol, timeframe string, candle domain.Candle) {
+	m.mu.RLock()
+	ss, ok := m.streams[exchangeCode+"|"+symbol+"|"+timeframe]
+	m.mu.RUnlock()
+	if !ok {
+		return
+	}
+	ss.mu.Lock()
+	if ss.engine != nil {
+		if ss.openCandle == nil || !candle.OpenTime.Before(ss.openCandle.OpenTime) {
+			cc := candle
+			ss.openCandle = &cc
+		}
+	}
+	ss.mu.Unlock()
+}
+
+func (m *Manager) applyClosedCandle(ctx context.Context, task streamTask, candle domain.Candle) {
+	m.mu.RLock()
+	ss, ok := m.streams[task.exchange+"|"+task.symbol+"|"+task.timeframe]
+	m.mu.RUnlock()
+	if !ok {
+		return
+	}
+	ss.mu.Lock()
+	if ss.engine == nil || ss.inds == nil {
+		ss.pending = append(ss.pending, candle)
+		ss.mu.Unlock()
+		return
+	}
+	processed := m.processClosedLocked(ss, candle)
+	if processed {
+		m.persistSignalsLocked(ctx, task, ss, time.Now().UTC())
+		m.evaluateLocked(ctx, task, ss, false)
+		m.saveStateLocked(ctx, task, ss, time.Now().UTC())
+	}
+	ss.mu.Unlock()
+	if processed {
+		if err := m.store.UpsertCandles(ctx, []domain.Candle{candle}); err != nil {
+			m.log.Warn("cache websocket candle failed", "error", err)
+		}
+	}
+}
+
+func (m *Manager) evaluateSymbol(ctx context.Context, exchangeCode, symbol string) {
+	m.mu.RLock()
+	type item struct {
+		task streamTask
+		ss   *streamRuntime
+	}
+	var items []item
+	for key, ss := range m.streams {
+		parts := strings.Split(key, "|")
+		if len(parts) != 3 || parts[0] != exchangeCode || parts[1] != symbol {
+			continue
+		}
+		items = append(items, item{task: streamTask{exchange: parts[0], symbol: parts[1], timeframe: parts[2]}, ss: ss})
+	}
+	m.mu.RUnlock()
+	for _, it := range items {
+		it.ss.mu.Lock()
+		if it.ss.engine != nil {
+			m.evaluateLocked(ctx, it.task, it.ss, false)
+		}
+		it.ss.mu.Unlock()
 	}
 }
 
@@ -191,11 +409,15 @@ func (m *Manager) maybeRun(ctx context.Context, task streamTask) {
 	ss := m.stream(task)
 	now := time.Now()
 	ss.mu.Lock()
-	if ss.running || (!ss.lastRun.IsZero() && time.Since(ss.lastRun) < m.pollEvery(task.timeframe)) {
-		ss.mu.Unlock()
+	due := ss.lastRun.IsZero() || time.Since(ss.lastRun) >= m.pollEvery(task.timeframe)
+	ss.mu.Unlock()
+	if !due {
 		return
 	}
-	ss.running = true
+	if !ss.runMu.TryLock() {
+		return
+	}
+	ss.mu.Lock()
 	ss.lastRun = now
 	ss.mu.Unlock()
 
@@ -206,12 +428,11 @@ func (m *Manager) maybeRun(ctx context.Context, task streamTask) {
 		case m.sem <- struct{}{}:
 			defer func() { <-m.sem }()
 		case <-ctx.Done():
-			ss.mu.Lock()
-			ss.running = false
-			ss.mu.Unlock()
+			ss.runMu.Unlock()
 			return
 		}
-		m.runStream(ctx, task, ss)
+		defer ss.runMu.Unlock()
+		m.runStream(ctx, task, ss, false)
 	}()
 }
 
@@ -253,20 +474,15 @@ func (m *Manager) stream(task streamTask) *streamRuntime {
 	return ss
 }
 
-func (m *Manager) runStream(ctx context.Context, task streamTask, ss *streamRuntime) {
-	defer func() {
-		ss.mu.Lock()
-		ss.running = false
-		ss.mu.Unlock()
-	}()
-	if err := m.doRunStream(ctx, task, ss); err != nil {
+func (m *Manager) runStream(ctx context.Context, task streamTask, ss *streamRuntime, force bool) {
+	if err := m.doRunStream(ctx, task, ss, force); err != nil {
 		m.log.Error("live stream failed", "exchange", task.exchange, "symbol", task.symbol,
 			"timeframe", task.timeframe, "error", err)
 		m.publishError(task, ss, err)
 	}
 }
 
-func (m *Manager) doRunStream(ctx context.Context, task streamTask, ss *streamRuntime) error {
+func (m *Manager) doRunStream(ctx context.Context, task streamTask, ss *streamRuntime, force bool) error {
 	m.mu.RLock()
 	cfg := m.liveCfg
 	hasConfig := m.hasConfig
@@ -290,20 +506,26 @@ func (m *Manager) doRunStream(ctx context.Context, task streamTask, ss *streamRu
 		return err
 	}
 	now := time.Now().UTC()
-	cfgHash := algorithm.ConfigFingerprint(algoCfg)
+
+	// REST ticker keeps 24h statistics fresh and acts as the price fallback
+	// while a WebSocket is reconnecting. It never replaces a newer trade price.
+	ticker, tickErr := adapter.FetchTicker(ctx, task.symbol)
+	liveErr := ""
+	if tickErr == nil {
+		// A connected, fresh WebSocket price is authoritative. REST only fills
+		// gaps and refreshes rolling stats; it must not move the canonical price
+		// backwards.
+		if row, ok := m.market.Get(task.exchange, task.symbol); ok && row.Connected && row.Price > 0 && !m.market.IsStale(row) {
+			m.market.ApplyTickerStats(ticker)
+		} else {
+			m.market.ApplyTicker(ticker, "rest")
+		}
+		m.maybePersistMarket(task.exchange, task.symbol, force)
+	} else {
+		liveErr = "market ticker unavailable: " + tickErr.Error()
+	}
 
 	ss.mu.Lock()
-	if !ss.initialized || ss.cfgHash != cfgHash {
-		ss.engine = algorithm.New(algoCfg, task.exchange, task.symbol, task.timeframe)
-		ss.inds = strategy.NewIndicatorSet(algoCfg)
-		ss.initialized = true
-		ss.cfgHash = cfgHash
-		ss.lastClosed = time.Time{}
-		ss.lastCandle = nil
-		ss.openCandle = nil
-		ss.lastSnap = strategy.Snapshot{}
-		ss.persisted = map[string]persistedSignal{}
-	}
 	lastClosed := ss.lastClosed
 	ss.mu.Unlock()
 
@@ -316,14 +538,40 @@ func (m *Manager) doRunStream(ctx context.Context, task streamTask, ss *streamRu
 		return fmt.Errorf("fetch candles: %w", err)
 	}
 
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+
+	cfgHash := algorithm.ConfigFingerprint(algoCfg)
+	if !ss.initialized || ss.cfgHash != cfgHash {
+		ss.engine = algorithm.New(algoCfg, task.exchange, task.symbol, task.timeframe)
+		ss.inds = strategy.NewIndicatorSet(algoCfg)
+		ss.initialized = true
+		ss.cfgHash = cfgHash
+		ss.exitSensitivity = algoCfg.ExitSensitivity
+		ss.lastClosed = time.Time{}
+		ss.lastCandle = nil
+		ss.openCandle = nil
+		ss.lastSnap = strategy.Snapshot{}
+		ss.persisted = map[string]persistedSignal{}
+		ss.pending = nil
+		lastClosed = time.Time{}
+	}
+
+	sort.Slice(candles, func(i, j int) bool { return candles[i].OpenTime.Before(candles[j].OpenTime) })
+	seen := map[int64]struct{}{}
 	var newClosed []domain.Candle
 	var openCandle *domain.Candle
 	for i := range candles {
 		c := candles[i]
 		if c.Closed && !c.CloseTime.After(now) {
-			if lastClosed.IsZero() || c.OpenTime.After(lastClosed) {
-				newClosed = append(newClosed, c)
+			if !lastClosed.IsZero() && !c.OpenTime.After(lastClosed) {
+				continue
 			}
+			if _, dup := seen[c.OpenTime.UnixMilli()]; dup {
+				continue
+			}
+			seen[c.OpenTime.UnixMilli()] = struct{}{}
+			newClosed = append(newClosed, c)
 		} else {
 			cc := c
 			openCandle = &cc
@@ -332,38 +580,97 @@ func (m *Manager) doRunStream(ctx context.Context, task streamTask, ss *streamRu
 	if openCandle != nil {
 		ss.openCandle = openCandle
 	}
-	if len(newClosed) > 0 {
-		for i := range newClosed {
-			c := newClosed[i]
-			snap := ss.inds.Update(c)
-			if snap.HARSI.Ready {
-				ss.engine.Process(strategy.InputFrom(c, snap))
-			}
-			ss.lastSnap = snap
-			cc := c
-			ss.lastCandle = &cc
-		}
-		ss.lastClosed = newClosed[len(newClosed)-1].OpenTime
-		if err := m.store.UpsertCandles(ctx, newClosed); err != nil {
-			m.log.Warn("cache candles failed", "error", err)
-		}
+
+	for _, c := range newClosed {
+		m.processClosedLocked(ss, c)
 	}
 	if ss.lastCandle == nil {
 		return fmt.Errorf("no closed candles available for %s %s %s", task.exchange, task.symbol, task.timeframe)
 	}
 
-	m.persistSignals(ctx, task, ss, now)
+	m.persistSignalsLocked(ctx, task, ss, now)
+	m.evaluateLocked(ctx, task, ss, force)
+	m.saveStateLocked(ctx, task, ss, now)
+	ss.engine.Prune(now.Add(-24 * time.Hour))
 
-	price := ss.lastCandle.Close
-	ticker, tickErr := adapter.FetchTicker(ctx, task.symbol)
-	liveErr := ""
-	if tickErr == nil && ticker.Price > 0 {
-		price = ticker.Price
-	} else if tickErr != nil {
-		liveErr = "market ticker unavailable: " + tickErr.Error()
+	if len(newClosed) > 0 {
+		if err := m.store.UpsertCandles(ctx, newClosed); err != nil {
+			m.log.Warn("cache candles failed", "error", err)
+		}
+	}
+	if liveErr != "" {
+		m.log.Debug("live ticker unavailable", "exchange", task.exchange, "symbol", task.symbol, "error", liveErr)
+	}
+	return nil
+}
+
+// processClosedLocked applies a confirmed candle exactly once, in ascending
+// open-time order. Duplicate, delayed and out-of-order candles are ignored.
+func (m *Manager) processClosedLocked(ss *streamRuntime, candle domain.Candle) bool {
+	if ss.engine == nil || ss.inds == nil {
+		return false
+	}
+	if !ss.lastClosed.IsZero() && !candle.OpenTime.After(ss.lastClosed) {
+		return false
+	}
+	snap := ss.inds.Update(candle)
+	if snap.HARSI.Ready {
+		ss.engine.Process(strategy.InputFrom(candle, snap))
+	}
+	ss.lastSnap = snap
+	ss.lastClosed = candle.OpenTime
+	cc := candle
+	ss.lastCandle = &cc
+	if ss.openCandle != nil && !ss.openCandle.OpenTime.After(candle.OpenTime) {
+		ss.openCandle = nil
+	}
+	return true
+}
+
+// evaluateLocked recomputes every price-dependent value from the single
+// authoritative market price, evaluates real-time extreme exits, persists
+// throttled evaluation state and publishes a coherent snapshot.
+func (m *Manager) evaluateLocked(ctx context.Context, task streamTask, ss *streamRuntime, force bool) {
+	now := time.Now().UTC()
+	marketRow, hasMarket := m.market.Get(task.exchange, task.symbol)
+	price := marketRow.Price
+	if price <= 0 && ss.lastCandle != nil {
+		price = ss.lastCandle.Close
 	}
 
 	current := ss.engine.Current()
+	critical := false
+
+	// Extreme exit sensitivity evaluates the provisional intrabar oscillator
+	// from the current open candle plus the latest market price. Confirmed
+	// indicator state is never mutated by this preview.
+	if current != nil && current.Status == domain.StatusActive && current.ExitTime == nil &&
+		ss.exitSensitivity == domain.ExitSensitivityExtreme && current.EntryPrice != nil && price > 0 {
+		if open := currentOpenCandle(ss, task.timeframe, now); open != nil {
+			cc := *open
+			cc.Close = price
+			if price > cc.High {
+				cc.High = price
+			}
+			if price < cc.Low {
+				cc.Low = price
+			}
+			preview := ss.inds.Preview(cc)
+			if preview.HARSI.Ready && ss.engine.ExitExtremeReached(current, preview.HARSI.Close) {
+				in := strategy.InputFrom(cc, preview)
+				at := now
+				if hasMarket && !marketRow.MarketTime.IsZero() {
+					at = marketRow.MarketTime
+				}
+				if ss.engine.ExitAtPrice(in, price, at, "EXIT_EXTREME") {
+					critical = true
+					m.persistSignalsLocked(ctx, task, ss, now)
+				}
+			}
+		}
+	}
+
+	current = ss.engine.Current()
 	if current != nil && current.Status == domain.StatusActive && current.EntryPrice != nil {
 		quantity := 0.0
 		if current.Quantity != nil {
@@ -374,13 +681,14 @@ func (m *Manager) doRunStream(ctx context.Context, task streamTask, ss *streamRu
 		if current.Capital > 0 {
 			pct = gross / current.Capital * 100
 		}
-		current.LastPrice = &price
+		current.LastPrice = floatPtr(price)
 		current.UnrealizedPnL = gross
-		current.PnLPct = &pct
-		if current.ID != uuid.Nil {
+		current.PnLPct = floatPtr(pct)
+		if current.ID != uuid.Nil && now.Sub(ss.lastEvalSave) >= time.Second {
 			if err := m.store.UpdateSignalEvaluation(ctx, current.ID, price, gross, pct); err != nil {
 				m.log.Warn("update live signal evaluation failed", "error", err)
 			}
+			ss.lastEvalSave = now
 		}
 	}
 
@@ -403,15 +711,18 @@ func (m *Manager) doRunStream(ctx context.Context, task streamTask, ss *streamRu
 		}
 	}
 
-	ind := buildIndicatorSnapshot(ss.lastSnap, cfg)
 	active := current
 	if active != nil && active.Status != domain.StatusActive {
 		active = nil
 	}
 
+	m.mu.RLock()
+	cfg := m.liveCfg
+	m.mu.RUnlock()
+
 	var exitPending *ExitPending
-	if active != nil && active.ExitExtremeTime != nil && ss.openCandle != nil &&
-		ss.openCandle.OpenTime.After(ss.lastClosed.Add(-duration)) {
+	if active != nil && active.ExitSensitivity == domain.ExitSensitivityRegular &&
+		active.ExitExtremeTime != nil && ss.openCandle != nil && price > 0 {
 		expected := "red"
 		if active.Direction == domain.Long {
 			expected = "green"
@@ -431,21 +742,24 @@ func (m *Manager) doRunStream(ctx context.Context, task streamTask, ss *streamRu
 		}
 	}
 
+	ind := buildIndicatorSnapshot(ss.lastSnap, cfg)
 	snap := Snapshot{
 		Exchange:      task.exchange,
 		Symbol:        task.symbol,
 		Timeframe:     task.timeframe,
 		Price:         price,
-		Change24hPct:  ticker.Change24hPct,
-		High24h:       ticker.High24h,
-		Low24h:        ticker.Low24h,
-		Volume24h:     ticker.Volume24h,
-		MarketTime:    ticker.Time,
+		Change24hPct:  marketRow.Change24hPct,
+		High24h:       marketRow.High24h,
+		Low24h:        marketRow.Low24h,
+		Volume24h:     marketRow.Volume24h,
+		MarketTime:    marketRow.MarketTime,
+		Market:        marketRow,
+		MarketStale:   m.market.IsStale(marketRow),
+		UpdateID:      marketRow.UpdateID,
 		Indicators:    ind,
 		State:         ss.engine.State(),
 		RecentSignals: recent,
 		ExitPending:   exitPending,
-		Error:         liveErr,
 		UpdatedAt:     now,
 	}
 	if ss.lastCandle != nil {
@@ -470,48 +784,37 @@ func (m *Manager) doRunStream(ctx context.Context, task streamTask, ss *streamRu
 		}
 	}
 
-	ss.mu.Lock()
-	ss.snapshot = snap
-	lastStateSave := ss.lastStateSave
-	ss.mu.Unlock()
-
-	m.hub.Publish(ws.NewEnvelope("snapshot", task.exchange, task.symbol, task.timeframe, snap))
-	if exitPending != nil && snap.Active != nil {
-		m.hub.Publish(ws.NewEnvelope("exit_pending", task.exchange, task.symbol, task.timeframe, map[string]any{
-			"signal":  snap.Active,
-			"pending": exitPending,
-		}))
+	publish := force || critical || now.Sub(ss.lastPublish) >= 750*time.Millisecond
+	if publish {
+		ss.snapshot = snap
+		ss.lastPublish = now
+		m.hub.Publish(ws.NewEnvelope("snapshot", task.exchange, task.symbol, task.timeframe, snap))
+		if exitPending != nil && snap.Active != nil {
+			m.hub.Publish(ws.NewEnvelope("exit_pending", task.exchange, task.symbol, task.timeframe, map[string]any{
+				"signal":  snap.Active,
+				"pending": exitPending,
+			}))
+		}
+	} else {
+		ss.snapshot = snap
 	}
-
-	if time.Since(lastStateSave) > 30*time.Second {
-		state := map[string]any{
-			"state":      ss.engine.State(),
-			"price":      price,
-			"lastClosed": ss.lastClosed,
-			"indicators": ind,
-			"updatedAt":  now,
-		}
-		if current != nil {
-			state["current"] = map[string]any{
-				"direction": current.Direction,
-				"status":    current.Status,
-				"state":     current.State,
-				"extreme":   current.ExtremeTime,
-			}
-		}
-		if err := m.store.SaveLiveState(ctx, task.exchange, task.symbol, task.timeframe, ss.lastClosed, state); err != nil {
-			m.log.Warn("save live state failed", "error", err)
-		}
-		ss.mu.Lock()
-		ss.lastStateSave = now
-		ss.mu.Unlock()
-	}
-
-	ss.engine.Prune(cutoff)
-	return nil
 }
 
-func (m *Manager) persistSignals(ctx context.Context, task streamTask, ss *streamRuntime, now time.Time) {
+func currentOpenCandle(ss *streamRuntime, timeframe string, now time.Time) *domain.Candle {
+	if ss.openCandle == nil {
+		return nil
+	}
+	duration, err := domain.TimeframeDuration(timeframe)
+	if err != nil {
+		return nil
+	}
+	if now.Sub(ss.openCandle.OpenTime) > 2*duration {
+		return nil
+	}
+	return ss.openCandle
+}
+
+func (m *Manager) persistSignalsLocked(ctx context.Context, task streamTask, ss *streamRuntime, now time.Time) {
 	cutoff := now.Add(-24 * time.Hour)
 	current := ss.engine.Current()
 	for _, sig := range ss.engine.Signals() {
@@ -539,6 +842,63 @@ func (m *Manager) persistSignals(ctx context.Context, task streamTask, ss *strea
 	}
 }
 
+func (m *Manager) saveStateLocked(ctx context.Context, task streamTask, ss *streamRuntime, now time.Time) {
+	if now.Sub(ss.lastStateSave) < 30*time.Second {
+		return
+	}
+	price := 0.0
+	if row, ok := m.market.Get(task.exchange, task.symbol); ok {
+		price = row.Price
+	}
+	if price <= 0 && ss.lastCandle != nil {
+		price = ss.lastCandle.Close
+	}
+	m.mu.RLock()
+	cfg := m.liveCfg
+	m.mu.RUnlock()
+	state := map[string]any{
+		"state":      ss.engine.State(),
+		"price":      price,
+		"lastClosed": ss.lastClosed,
+		"indicators": buildIndicatorSnapshot(ss.lastSnap, cfg),
+		"updatedAt":  now,
+	}
+	if current := ss.engine.Current(); current != nil {
+		state["current"] = map[string]any{
+			"direction":       current.Direction,
+			"status":          current.Status,
+			"state":           current.State,
+			"extreme":         current.ExtremeTime,
+			"exitSensitivity": current.ExitSensitivity,
+		}
+	}
+	if err := m.store.SaveLiveState(ctx, task.exchange, task.symbol, task.timeframe, ss.lastClosed, state); err != nil {
+		m.log.Warn("save live state failed", "error", err)
+	}
+	ss.lastStateSave = now
+}
+
+func (m *Manager) maybePersistMarket(exchangeCode, symbol string, force bool) {
+	key := exchangeCode + "|" + symbol
+	m.mu.Lock()
+	last := m.marketSaveAt[key]
+	if !force && time.Since(last) < 2*time.Second {
+		m.mu.Unlock()
+		return
+	}
+	m.marketSaveAt[key] = time.Now()
+	m.mu.Unlock()
+	row, ok := m.market.Get(exchangeCode, symbol)
+	if !ok || row.Price <= 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := m.store.SaveMarketPrices(ctx, []domain.MarketPriceSnapshot{row}); err != nil {
+		m.log.Warn("persist market price failed", "error", err)
+	}
+}
+
 func (m *Manager) publishError(task streamTask, ss *streamRuntime, err error) {
 	now := time.Now().UTC()
 	ss.mu.Lock()
@@ -552,6 +912,153 @@ func (m *Manager) publishError(task streamTask, ss *streamRuntime, err error) {
 	ss.mu.Unlock()
 	m.hub.Publish(ws.NewEnvelope("error", task.exchange, task.symbol, task.timeframe, map[string]any{"message": err.Error()}))
 	m.hub.Publish(ws.NewEnvelope("snapshot", task.exchange, task.symbol, task.timeframe, snap))
+}
+
+// Refresh performs one application-wide refresh cycle. Concurrent callers share
+// the in-flight cycle instead of launching duplicate work. Every stream in the
+// report carries the same update id.
+func (m *Manager) Refresh(ctx context.Context) RefreshReport {
+	m.refreshMu.Lock()
+	if ch := m.refreshInFlight; ch != nil {
+		m.refreshMu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+		}
+		m.refreshMu.Lock()
+		var report RefreshReport
+		if m.lastRefresh != nil {
+			report = *m.lastRefresh
+		}
+		m.refreshMu.Unlock()
+		return report
+	}
+	done := make(chan struct{})
+	m.refreshInFlight = done
+	m.refreshMu.Unlock()
+
+	report := m.performRefresh(ctx)
+
+	m.refreshMu.Lock()
+	m.lastRefresh = &report
+	m.refreshInFlight = nil
+	close(done)
+	m.refreshMu.Unlock()
+	return report
+}
+
+func (m *Manager) performRefresh(ctx context.Context) RefreshReport {
+	updateID := uuid.NewString()
+	started := time.Now().UTC()
+	report := RefreshReport{UpdateID: updateID, StartedAt: started, Streams: []RefreshStreamResult{}, Errors: []string{}}
+
+	m.reloadConfig(ctx)
+	m.loadCatalog(ctx)
+
+	m.mu.RLock()
+	cfg := m.liveCfg
+	hasConfig := m.hasConfig
+	exchanges := append([]domain.Exchange(nil), m.exchanges...)
+	pairs := append([]domain.TradingPair(nil), m.pairs...)
+	m.mu.RUnlock()
+	if !hasConfig {
+		report.Errors = append(report.Errors, "live configuration is not loaded")
+		report.CompletedAt = time.Now().UTC()
+		report.DurationMs = report.CompletedAt.Sub(started).Milliseconds()
+		return report
+	}
+
+	type taskResult struct {
+		task streamTask
+		err  error
+	}
+	var mu sync.Mutex
+	var tasks []streamTask
+	for _, ex := range exchanges {
+		if !ex.Enabled {
+			continue
+		}
+		if _, ok := m.registry.Get(ex.Code); !ok {
+			continue
+		}
+		for _, pair := range pairs {
+			if !pair.Enabled {
+				continue
+			}
+			for _, tf := range cfg.Timeframes {
+				tasks = append(tasks, streamTask{exchange: ex.Code, symbol: pair.Symbol, timeframe: tf})
+			}
+		}
+	}
+
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	results := make([]taskResult, 0, len(tasks))
+	for _, task := range tasks {
+		task := task
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				mu.Lock()
+				results = append(results, taskResult{task: task, err: ctx.Err()})
+				mu.Unlock()
+				return
+			}
+			ss := m.stream(task)
+			ss.runMu.Lock()
+			err := m.doRunStream(ctx, task, ss, true)
+			ss.runMu.Unlock()
+			mu.Lock()
+			results = append(results, taskResult{task: task, err: err})
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+
+	sort.Slice(results, func(i, j int) bool {
+		a, b := results[i].task, results[j].task
+		if a.exchange != b.exchange {
+			return a.exchange < b.exchange
+		}
+		if a.symbol != b.symbol {
+			return a.symbol < b.symbol
+		}
+		return a.timeframe < b.timeframe
+	})
+	for _, res := range results {
+		row, _ := m.market.Get(res.task.exchange, res.task.symbol)
+		result := RefreshStreamResult{
+			Exchange:   res.task.exchange,
+			Symbol:     res.task.symbol,
+			Timeframe:  res.task.timeframe,
+			Price:      row.Price,
+			UpdateID:   updateID,
+			MarketTime: row.MarketTime,
+		}
+		if res.err != nil {
+			result.Error = res.err.Error()
+			report.Errors = append(report.Errors, fmt.Sprintf("%s %s %s: %v", res.task.exchange, res.task.symbol, res.task.timeframe, res.err))
+		}
+		report.Streams = append(report.Streams, result)
+	}
+
+	snapshots := m.Snapshots()
+	report.SnapshotCount = len(snapshots)
+	report.CompletedAt = time.Now().UTC()
+	report.DurationMs = report.CompletedAt.Sub(report.StartedAt).Milliseconds()
+	m.hub.Publish(ws.NewEnvelope("refresh", "", "", "", map[string]any{
+		"report":    report,
+		"snapshots": snapshots,
+	}))
+	return report
+}
+
+func (m *Manager) Markets() []domain.MarketPriceSnapshot {
+	return m.market.All()
 }
 
 func signalKey(s *domain.Signal) string {
@@ -587,6 +1094,8 @@ func cloneSignal(s *domain.Signal) *domain.Signal {
 	return &out
 }
 
+func floatPtr(v float64) *float64 { return &v }
+
 func buildIndicatorSnapshot(s strategy.Snapshot, cfg domain.LiveConfig) IndicatorSnapshot {
 	h := s.HARSI
 	ct := s.CT
@@ -598,7 +1107,7 @@ func buildIndicatorSnapshot(s strategy.Snapshot, cfg domain.LiveConfig) Indicato
 		HARSIRawRSI:   h.RawRSI,
 		HARSIColor:    h.Color,
 		Oscillator:    h.Close,
-		ExtremeZone:   indicators.ExtremeZone(h.Close, cfg.Sensitivity, cfg.UpperBand, cfg.UpperExtreme, cfg.LowerBand, cfg.LowerExtreme),
+		ExtremeZone:   indicators.ExtremeZone(h.Close, cfg.EntrySensitivity, cfg.UpperBand, cfg.UpperExtreme, cfg.LowerBand, cfg.LowerExtreme),
 		CTVolume:      ct.Volume,
 		CTVolumeMA:    ct.VolumeMA,
 		CTMAReady:     ct.Ready,

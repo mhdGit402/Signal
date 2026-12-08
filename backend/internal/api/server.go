@@ -17,7 +17,7 @@ import (
 	"github.com/signal-platform/backend/internal/ws"
 )
 
-const Version = "1.0.0"
+const Version = "1.1.0"
 
 //go:embed openapi.yaml
 var openapiSpec []byte
@@ -57,8 +57,11 @@ func (s *Server) Router() *gin.Engine {
 
 	v1.GET("/live/status", s.getLiveStatus)
 	v1.GET("/live/snapshots", s.getLiveSnapshots)
+	v1.GET("/live/markets", s.getMarketPrices)
+	v1.POST("/live/refresh", s.refreshLive)
 
 	v1.GET("/signals", s.listSignals)
+	v1.GET("/signals/summary", s.summarizeSignals)
 	v1.GET("/signals/active", s.listActiveSignals)
 	v1.GET("/signals/:id", s.getSignal)
 

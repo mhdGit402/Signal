@@ -72,12 +72,13 @@ func (s *Store) ListPairs(ctx context.Context) ([]domain.TradingPair, error) {
 
 func (s *Store) GetLiveConfig(ctx context.Context) (domain.LiveConfig, error) {
 	var c domain.LiveConfig
-	err := s.pool.QueryRow(ctx, `SELECT exchange_code, symbol, timeframes, sensitivity, rsi_length, open_smoothing,
-		ct_ma_length, ct_ma_type, data_mode, upper_band, upper_extreme, lower_band, lower_extreme,
-		capital, leverage, fee_rate, updated_at
+	err := s.pool.QueryRow(ctx, `SELECT exchange_code, symbol, timeframes, entry_sensitivity, exit_sensitivity,
+		rsi_length, open_smoothing, ct_ma_length, ct_ma_type, data_mode, upper_band, upper_extreme,
+		lower_band, lower_extreme, capital, leverage, fee_rate, updated_at
 		FROM algorithm_configs WHERE scope='live' ORDER BY created_at LIMIT 1`).Scan(
-		&c.Exchange, &c.Symbol, &c.Timeframes, &c.Sensitivity, &c.RSILength, &c.OpenSmoothing,
-		&c.CTMALength, &c.CTMAType, &c.DataMode, &c.UpperBand, &c.UpperExtreme, &c.LowerBand, &c.LowerExtreme,
+		&c.Exchange, &c.Symbol, &c.Timeframes, &c.EntrySensitivity, &c.ExitSensitivity,
+		&c.RSILength, &c.OpenSmoothing, &c.CTMALength, &c.CTMAType, &c.DataMode,
+		&c.UpperBand, &c.UpperExtreme, &c.LowerBand, &c.LowerExtreme,
 		&c.Capital, &c.Leverage, &c.FeeRate, &c.UpdatedAt,
 	)
 	if err != nil {
@@ -91,12 +92,14 @@ func (s *Store) GetLiveConfig(ctx context.Context) (domain.LiveConfig, error) {
 
 func (s *Store) SaveLiveConfig(ctx context.Context, c domain.LiveConfig) (domain.LiveConfig, error) {
 	err := s.pool.QueryRow(ctx, `UPDATE algorithm_configs SET
-		exchange_code=$1, symbol=$2, timeframes=$3, sensitivity=$4, rsi_length=$5, open_smoothing=$6,
-		ct_ma_length=$7, ct_ma_type=$8, data_mode=$9, upper_band=$10, upper_extreme=$11,
-		lower_band=$12, lower_extreme=$13, capital=$14, leverage=$15, fee_rate=$16, updated_at=NOW()
+		exchange_code=$1, symbol=$2, timeframes=$3, entry_sensitivity=$4, exit_sensitivity=$5,
+		rsi_length=$6, open_smoothing=$7, ct_ma_length=$8, ct_ma_type=$9, data_mode=$10,
+		upper_band=$11, upper_extreme=$12, lower_band=$13, lower_extreme=$14,
+		capital=$15, leverage=$16, fee_rate=$17, updated_at=NOW()
 		WHERE scope='live' RETURNING updated_at`,
-		c.Exchange, c.Symbol, c.Timeframes, c.Sensitivity, c.RSILength, c.OpenSmoothing,
-		c.CTMALength, c.CTMAType, c.DataMode, c.UpperBand, c.UpperExtreme, c.LowerBand, c.LowerExtreme,
+		c.Exchange, c.Symbol, c.Timeframes, c.EntrySensitivity, c.ExitSensitivity,
+		c.RSILength, c.OpenSmoothing, c.CTMALength, c.CTMAType, c.DataMode,
+		c.UpperBand, c.UpperExtreme, c.LowerBand, c.LowerExtreme,
 		c.Capital, c.Leverage, c.FeeRate).Scan(&c.UpdatedAt)
 	if err != nil {
 		return c, err
@@ -193,10 +196,12 @@ func (s *Store) CreateBacktest(ctx context.Context, bt *domain.Backtest) error {
 	bt.ID = uuid.New()
 	bt.CreatedAt = time.Now().UTC()
 	_, err = s.pool.Exec(ctx, `INSERT INTO backtests
-		(id, status, progress, exchange_code, symbol, timeframe, sensitivity, start_time, end_time, timezone,
-		 initial_capital, leverage, fee_rate, rsi_length, open_smoothing, ct_ma_length, config_snapshot)
-		VALUES ($1,'pending',0,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb)`,
-		bt.ID, bt.Exchange, bt.Symbol, bt.Timeframe, bt.Sensitivity, bt.StartTime, bt.EndTime, bt.Timezone,
+		(id, status, progress, exchange_code, symbol, timeframe, entry_sensitivity, exit_sensitivity,
+		 capital_mode, start_time, end_time, timezone, initial_capital, leverage, fee_rate,
+		 rsi_length, open_smoothing, ct_ma_length, config_snapshot)
+		VALUES ($1,'pending',0,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::jsonb)`,
+		bt.ID, bt.Exchange, bt.Symbol, bt.Timeframe, bt.EntrySensitivity, bt.ExitSensitivity,
+		bt.CapitalMode, bt.StartTime, bt.EndTime, bt.Timezone,
 		bt.InitialCapital, bt.Leverage, bt.FeeRate, bt.RSILength, bt.OpenSmoothing, bt.CTMALength, string(raw))
 	return err
 }
@@ -244,11 +249,12 @@ func (s *Store) CompleteBacktest(ctx context.Context, id uuid.UUID, summary doma
 			exitRaw, _ := json.Marshal(t.ExitCandle)
 			if _, err := tx.Exec(ctx, `INSERT INTO backtest_trades
 				(backtest_id, seq, direction, entry_price, exit_price, entry_time, exit_time, entry_candle, exit_candle,
-				 quantity, margin, notional, leverage, fees, gross_pnl, net_pnl, pnl_pct, initial_capital, final_capital, exit_reason)
-				VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
+				 quantity, margin, notional, leverage, fees, gross_pnl, net_pnl, pnl_pct, initial_capital,
+				 final_capital, exit_reason, exit_sensitivity, liquidated)
+				VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)`,
 				id, t.Seq, t.Direction, t.EntryPrice, t.ExitPrice, t.EntryTime, t.ExitTime, string(entryRaw), string(exitRaw),
 				t.Quantity, t.Margin, t.Notional, t.Leverage, t.Fees, t.GrossPnL, t.NetPnL, t.PnLPct,
-				t.InitialCapital, t.FinalCapital, t.ExitReason); err != nil {
+				t.InitialCapital, t.FinalCapital, t.ExitReason, t.ExitSensitivity, t.Liquidated); err != nil {
 				return err
 			}
 		}
@@ -264,7 +270,8 @@ func (s *Store) ListBacktests(ctx context.Context, limit, offset int) ([]domain.
 	if err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM backtests`).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-	rows, err := s.pool.Query(ctx, `SELECT id, status, progress, exchange_code, symbol, timeframe, sensitivity, start_time, end_time,
+	rows, err := s.pool.Query(ctx, `SELECT id, status, progress, exchange_code, symbol, timeframe,
+		entry_sensitivity, exit_sensitivity, capital_mode, start_time, end_time,
 		timezone, initial_capital, leverage, fee_rate, rsi_length, open_smoothing, ct_ma_length,
 		COALESCE(config_snapshot,'{}'::jsonb), summary, COALESCE(error,''), candles_processed, created_at, started_at, completed_at
 		FROM backtests ORDER BY created_at DESC LIMIT $1 OFFSET $2`, limit, offset)
@@ -284,7 +291,8 @@ func (s *Store) ListBacktests(ctx context.Context, limit, offset int) ([]domain.
 }
 
 func (s *Store) GetBacktest(ctx context.Context, id uuid.UUID) (domain.Backtest, error) {
-	row := s.pool.QueryRow(ctx, `SELECT id, status, progress, exchange_code, symbol, timeframe, sensitivity, start_time, end_time,
+	row := s.pool.QueryRow(ctx, `SELECT id, status, progress, exchange_code, symbol, timeframe,
+		entry_sensitivity, exit_sensitivity, capital_mode, start_time, end_time,
 		timezone, initial_capital, leverage, fee_rate, rsi_length, open_smoothing, ct_ma_length,
 		COALESCE(config_snapshot,'{}'::jsonb), summary, COALESCE(error,''), candles_processed, created_at, started_at, completed_at
 		FROM backtests WHERE id=$1`, id)
@@ -301,7 +309,7 @@ func (s *Store) ListBacktestTrades(ctx context.Context, id uuid.UUID, limit, off
 	}
 	rows, err := s.pool.Query(ctx, `SELECT id, backtest_id, seq, direction, entry_price, exit_price, entry_time, exit_time,
 		COALESCE(entry_candle,'null'::jsonb), COALESCE(exit_candle,'null'::jsonb), quantity, margin, notional, leverage, fees,
-		gross_pnl, net_pnl, pnl_pct, initial_capital, final_capital, exit_reason, created_at
+		gross_pnl, net_pnl, pnl_pct, initial_capital, final_capital, exit_reason, exit_sensitivity, liquidated, created_at
 		FROM backtest_trades WHERE backtest_id=$1 ORDER BY seq ASC LIMIT $2 OFFSET $3`, id, limit, offset)
 	if err != nil {
 		return nil, 0, err
@@ -313,7 +321,7 @@ func (s *Store) ListBacktestTrades(ctx context.Context, id uuid.UUID, limit, off
 		var entryRaw, exitRaw []byte
 		if err := rows.Scan(&t.ID, &t.BacktestID, &t.Seq, &t.Direction, &t.EntryPrice, &t.ExitPrice, &t.EntryTime, &t.ExitTime,
 			&entryRaw, &exitRaw, &t.Quantity, &t.Margin, &t.Notional, &t.Leverage, &t.Fees, &t.GrossPnL, &t.NetPnL,
-			&t.PnLPct, &t.InitialCapital, &t.FinalCapital, &t.ExitReason, &t.CreatedAt); err != nil {
+			&t.PnLPct, &t.InitialCapital, &t.FinalCapital, &t.ExitReason, &t.ExitSensitivity, &t.Liquidated, &t.CreatedAt); err != nil {
 			return nil, 0, err
 		}
 		_ = json.Unmarshal(entryRaw, &t.EntryCandle)
@@ -338,7 +346,8 @@ func scanBacktest(row interface{ Scan(...any) error }) (domain.Backtest, error) 
 	var bt domain.Backtest
 	var cfgRaw []byte
 	var summaryRaw []byte
-	if err := row.Scan(&bt.ID, &bt.Status, &bt.Progress, &bt.Exchange, &bt.Symbol, &bt.Timeframe, &bt.Sensitivity,
+	if err := row.Scan(&bt.ID, &bt.Status, &bt.Progress, &bt.Exchange, &bt.Symbol, &bt.Timeframe,
+		&bt.EntrySensitivity, &bt.ExitSensitivity, &bt.CapitalMode,
 		&bt.StartTime, &bt.EndTime, &bt.Timezone, &bt.InitialCapital, &bt.Leverage, &bt.FeeRate, &bt.RSILength,
 		&bt.OpenSmoothing, &bt.CTMALength, &cfgRaw, &summaryRaw, &bt.Error, &bt.CandlesProcessed,
 		&bt.CreatedAt, &bt.StartedAt, &bt.CompletedAt); err != nil {

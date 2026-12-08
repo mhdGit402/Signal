@@ -9,6 +9,8 @@ import {
   RefreshCw,
   ShieldCheck,
   Timer,
+  Wifi,
+  WifiOff,
   Zap,
 } from 'lucide-react'
 import { api } from '@/lib/api'
@@ -26,7 +28,7 @@ import {
   timeAgo,
   titleCase,
 } from '@/lib/format'
-import type { LiveConfig, LiveSnapshot, Signal, Timeframe, WsEnvelope } from '@/lib/types'
+import type { LiveConfig, LiveSnapshot, RefreshReport, Signal, Timeframe, WsEnvelope } from '@/lib/types'
 import { useSignalSocket, type SocketStatus } from '@/hooks/useSignalSocket'
 import { IndicatorPanel } from '@/components/IndicatorPanel'
 import { PriceChart } from '@/components/PriceChart'
@@ -91,29 +93,50 @@ export function LivePage() {
   const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState('')
   const [feed, setFeed] = useState<FeedItem[]>([])
+  const [lastRefresh, setLastRefresh] = useState<RefreshReport | null>(null)
+  const [registrySymbols, setRegistrySymbols] = useState<string[]>([])
+  const refreshGuard = useRef(false)
   const initialized = useRef(false)
 
-  const loadSnapshots = useCallback(async (quiet = false) => {
-    if (!quiet) setRefreshing(true)
+  const applySnapshots = useCallback((incoming: LiveSnapshot[]) => {
+    setSnapshots((previous) => mergeSnapshots(previous, incoming))
+  }, [])
+
+  // One application-wide refresh cycle: the backend validates prices, recalculates
+  // live values, updates the engine and persists state before returning the same
+  // snapshot set every section renders from.
+  const runRefresh = useCallback(async () => {
+    if (refreshGuard.current) return
+    refreshGuard.current = true
+    setRefreshing(true)
     try {
-      const response = await api.liveSnapshots()
-      setSnapshots((previous) => mergeSnapshots(previous, response.data))
-      setError('')
+      const response = await api.refreshLive()
+      const payload = response.data
+      applySnapshots(payload.snapshots)
+      setLastRefresh(payload.report)
+      if (payload.report.errors?.length) {
+        setError(`Refresh completed with ${payload.report.errors.length} stream error(s): ${payload.report.errors[0]}`)
+      } else {
+        setError('')
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load live snapshots')
+      // A failed refresh must never overwrite the last valid data.
+      setError(err instanceof Error ? err.message : 'Refresh failed')
     } finally {
+      refreshGuard.current = false
       setRefreshing(false)
       setLoading(false)
     }
-  }, [])
+  }, [applySnapshots])
 
   useEffect(() => {
     let active = true
-    Promise.all([api.liveSnapshots(), api.getLiveConfig()])
-      .then(([snapshotResponse, configResponse]) => {
+    Promise.all([api.liveSnapshots(), api.getLiveConfig(), api.markets()])
+      .then(([snapshotResponse, configResponse, marketResponse]) => {
         if (!active) return
-        setSnapshots((previous) => mergeSnapshots(previous, snapshotResponse.data))
+        applySnapshots(snapshotResponse.data)
         setConfig(configResponse.data)
+        setRegistrySymbols(marketResponse.data.map((item) => item.symbol))
         if (!initialized.current) {
           initialized.current = true
           setExchange(configResponse.data.exchange || 'binance')
@@ -131,14 +154,15 @@ export function LivePage() {
     return () => {
       active = false
     }
-  }, [])
-
-  useEffect(() => {
-    const id = window.setInterval(() => loadSnapshots(true), 12000)
-    return () => window.clearInterval(id)
-  }, [loadSnapshots])
+  }, [applySnapshots])
 
   const onMessage = useCallback((message: WsEnvelope) => {
+    if (message.type === 'refresh' && message.data) {
+      const payload = message.data as { report?: RefreshReport; snapshots?: LiveSnapshot[] }
+      if (payload.snapshots) applySnapshots(payload.snapshots)
+      if (payload.report) setLastRefresh(payload.report)
+      return
+    }
     if (message.type === 'snapshot' && message.data) {
       const snapshot = message.data as LiveSnapshot
       setSnapshots((previous) => ({
@@ -156,7 +180,7 @@ export function LivePage() {
         symbol: signal.symbol,
         timeframe: signal.timeframe,
         label: `${signal.direction} ${titleCase(signal.status)}`,
-        detail: `Extreme ${fmtSigned(signal.extremeValue)} · ${signal.sensitivity}`,
+        detail: `Extreme ${fmtSigned(signal.extremeValue)} · entry ${signal.entrySensitivity} · exit ${signal.exitSensitivity}`,
         time: message.timestamp,
         signal,
       }
@@ -211,10 +235,11 @@ export function LivePage() {
   const allSnapshots = useMemo(() => Object.values(snapshots), [snapshots])
   const symbols = useMemo(() => {
     const set = new Set<string>(DEFAULT_SYMBOLS)
+    registrySymbols.forEach((item) => set.add(item))
     allSnapshots.forEach((item) => set.add(item.symbol))
     if (config?.symbol) set.add(config.symbol)
     return Array.from(set).sort()
-  }, [allSnapshots, config])
+  }, [allSnapshots, config, registrySymbols])
 
   const availableExchanges = useMemo(() => {
     const set = new Set<string>(EXCHANGES)
@@ -267,21 +292,49 @@ export function LivePage() {
     <>
       <SectionTitle
         title="Live signals"
-        subtitle="Closed-candle evaluation across Binance, Bybit and OKX. Every state transition is persisted."
+        subtitle="Real-time exchange WebSocket prices with closed-candle strategy evaluation. Every state transition is persisted."
         action={
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Badge tone={socketTone(socketStatus)} dot>
               WS {socketStatus}
             </Badge>
-            <Button variant="secondary" size="sm" onClick={() => loadSnapshots()} loading={refreshing}>
-              <RefreshCw className="h-3.5 w-3.5" /> Refresh
+            {snapshot && (
+              <Badge tone={snapshot.marketStale ? 'warn' : 'neutral'} dot>
+                {snapshot.marketStale ? 'stale price' : 'live price'}
+              </Badge>
+            )}
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={runRefresh}
+              loading={refreshing}
+              disabled={refreshing}
+              aria-label="Refresh all live data"
+            >
+              <RefreshCw className={cn('h-3.5 w-3.5', refreshing && 'animate-spin')} /> Refresh all
             </Button>
           </div>
         }
       />
 
       {error && (
-        <div className="rounded-xl border border-bear/25 bg-bear/[0.07] px-4 py-3 text-sm text-bear">{error}</div>
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-bear/25 bg-bear/[0.07] px-4 py-3 text-sm text-bear">
+          <span className="min-w-0 break-words">{error}</span>
+          <Button variant="outline" size="sm" onClick={runRefresh} loading={refreshing}>
+            Retry
+          </Button>
+        </div>
+      )}
+
+      {lastRefresh && (
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-500">
+          <span>
+            Last full refresh {timeAgo(lastRefresh.completedAt)} · {lastRefresh.durationMs}ms ·{' '}
+            {lastRefresh.streams?.length ?? 0} streams
+          </span>
+          <span className="font-mono text-slate-600">cycle {lastRefresh.updateId?.slice(0, 8)}</span>
+          {lastRefresh.errors?.length > 0 && <span className="text-warn">{lastRefresh.errors.length} error(s)</span>}
+        </div>
       )}
 
       {exitAlerts.map((alert) => (
@@ -365,7 +418,7 @@ export function LivePage() {
               description={`${exchange.toUpperCase()} · ${symbol} · ${timeframe} has not produced a closed-candle snapshot yet. The engine fetches recent history on startup, so this usually takes a few seconds.`}
               icon={<Timer className="h-8 w-8" />}
               action={
-                <Button variant="secondary" size="sm" onClick={() => loadSnapshots()}>
+                <Button variant="secondary" size="sm" onClick={runRefresh} loading={refreshing}>
                   Retry now
                 </Button>
               }
@@ -414,6 +467,20 @@ export function LivePage() {
                       <Badge tone={directionTone(snapshot.direction)}>{snapshot.direction}</Badge>
                     </div>
                   )}
+                  <div className="mt-3 border-t border-white/[0.06] pt-2">
+                    <div className="text-[10px] font-semibold uppercase tracking-[0.1em] text-slate-600">Canonical price</div>
+                    <div className="font-mono text-base font-semibold tabular-nums text-slate-100">{fmtPrice(snapshot.price)}</div>
+                    <div className="mt-1 flex items-center justify-end gap-1 text-[10px] uppercase tracking-wide text-slate-500">
+                      {snapshot.market?.connected ? (
+                        <Wifi className="h-3 w-3 text-accent-400" />
+                      ) : (
+                        <WifiOff className="h-3 w-3 text-warn" />
+                      )}
+                      <span className={snapshot.marketStale ? 'text-warn' : undefined}>
+                        {snapshot.marketStale ? 'stale' : (snapshot.market?.source ?? 'market')}
+                      </span>
+                    </div>
+                  </div>
                 </div>
               </CardBody>
             </Card>
@@ -540,8 +607,9 @@ export function LivePage() {
                         </div>
                       ) : (
                         <p className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-3 text-[11px] leading-relaxed text-slate-500">
-                          Waiting for the opposite extreme and the exit reversal colour. Exits are only finalised when a
-                          candle closes.
+                          {trade.exitSensitivity === 'extreme'
+                            ? 'Extreme exit sensitivity: the trade closes immediately on the first confirmed opposite-extreme touch (live price is also checked intrabar).'
+                            : 'Regular exit sensitivity: waits for the opposite extreme followed by a reverted-colour closed candle.'}
                         </p>
                       )}
                     </>
@@ -556,7 +624,8 @@ export function LivePage() {
                         <Row label="Extreme value" value={fmtSigned(snapshot.current.extremeValue)} />
                         <Row label="Extreme time" value={fmtDateTime(snapshot.current.extremeTime)} />
                         <Row label="Reversal" value={snapshot.current.reversalTime ? fmtDateTime(snapshot.current.reversalTime) : 'pending'} />
-                        <Row label="Sensitivity" value={snapshot.current.sensitivity} />
+                        <Row label="Entry sensitivity" value={snapshot.current.entrySensitivity} />
+                        <Row label="Exit sensitivity" value={snapshot.current.exitSensitivity} />
                         <Row label="Config hash" value={snapshot.current.configHash || '—'} />
                       </div>
                       <p className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-3 text-[11px] leading-relaxed text-slate-500">

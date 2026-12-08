@@ -15,6 +15,7 @@ import (
 
 type Bybit struct {
 	client *httpClient
+	wsBase string
 	log    *slog.Logger
 
 	tickerMu   sync.Mutex
@@ -22,9 +23,13 @@ type Bybit struct {
 	tickerData map[string]domain.Ticker
 }
 
-func NewBybit(baseURL string, timeout time.Duration, log *slog.Logger) *Bybit {
+func NewBybit(baseURL, wsURL string, timeout time.Duration, log *slog.Logger) *Bybit {
+	if wsURL == "" {
+		wsURL = "wss://stream.bybit.com/v5/public/spot"
+	}
 	return &Bybit{
 		client:     newHTTPClient("bybit", []string{baseURL}, 120*time.Millisecond, timeout, log),
+		wsBase:     wsURL,
 		log:        log.With("exchange", "bybit"),
 		tickerData: map[string]domain.Ticker{},
 	}

@@ -1,6 +1,10 @@
 export type Timeframe = '1m' | '5m' | '15m'
 export type Direction = 'LONG' | 'SHORT'
-export type Sensitivity = 'regular' | 'high'
+export type EntrySensitivity = 'regular' | 'high'
+/** @deprecated use EntrySensitivity */
+export type Sensitivity = EntrySensitivity
+export type ExitSensitivity = 'regular' | 'extreme'
+export type CapitalMode = 'compound' | 'independent'
 
 export type SignalStatus =
   | 'EXTREME_DETECTED'
@@ -55,7 +59,8 @@ export interface Signal {
   exchange: string
   symbol: string
   timeframe: Timeframe
-  sensitivity: string
+  entrySensitivity: EntrySensitivity
+  exitSensitivity: ExitSensitivity
   direction: Direction
   status: SignalStatus
   state: SignalState
@@ -75,6 +80,7 @@ export interface Signal {
   exitTime?: string
   exitPrice?: number
   exitCandle?: Candle
+  exitReason?: string
   invalidationReason?: string
   lastPrice?: number
   unrealizedPnl: number
@@ -103,7 +109,8 @@ export interface LiveConfig {
   exchange: string
   symbol: string
   timeframes: Timeframe[]
-  sensitivity: Sensitivity
+  entrySensitivity: EntrySensitivity
+  exitSensitivity: ExitSensitivity
   rsiLength: number
   openSmoothing: number
   ctMaLength: number
@@ -146,16 +153,40 @@ export interface ExitPending {
   message: string
 }
 
-export interface LiveSnapshot {
+/** Authoritative latest market price for one exchange+symbol. */
+export interface MarketPriceSnapshot {
   exchange: string
   symbol: string
-  timeframe: Timeframe
   price: number
   change24hPct: number
   high24h: number
   low24h: number
   volume24h: number
   marketTime: string
+  source: 'websocket' | 'websocket-kline' | 'rest' | 'restored' | string
+  sequence: number
+  connected: boolean
+  connectionStatus: string
+  lastEventAt: string
+  updateId: string
+  updatedAt: string
+}
+
+export interface LiveSnapshot {
+  exchange: string
+  symbol: string
+  timeframe: Timeframe
+  /** Latest market price (continuous, intrabar) shared by every panel. */
+  price: number
+  change24hPct: number
+  high24h: number
+  low24h: number
+  volume24h: number
+  marketTime: string
+  market?: MarketPriceSnapshot
+  marketStale?: boolean
+  updateId?: string
+  /** Confirmed, closed candle used by strategy and indicator rules. */
   lastClosedCandle?: Candle
   openCandle?: Candle
   indicators: IndicatorSnapshot
@@ -200,6 +231,11 @@ export interface LiveStatus {
     hasError: boolean
     error?: string
     direction?: Direction
+    marketStale?: boolean
+    updateId?: string
+    marketTime?: string
+    connectionStatus?: string
+    source?: string
   }>
   count: number
   serverTime: string
@@ -218,7 +254,9 @@ export interface BacktestConfig {
   initialCapital: number
   symbol: string
   exchange: string
-  sensitivity: Sensitivity
+  entrySensitivity: EntrySensitivity
+  exitSensitivity: ExitSensitivity
+  capitalMode: CapitalMode
   timeframe: Timeframe
   startTime?: string
   endTime?: string
@@ -233,6 +271,7 @@ export interface BacktestConfig {
 export interface BacktestSummary {
   initialCapital: number
   finalCapital: number
+  capitalMode?: CapitalMode
   totalPnl: number
   totalReturnPct: number
   totalTrades: number
@@ -244,6 +283,11 @@ export interface BacktestSummary {
   grossLoss: number
   totalFees: number
   maxDrawdownPct: number
+  averagePnl?: number
+  averageWin?: number
+  averageLoss?: number
+  liquidatedTrades?: number
+  terminatedEarly?: boolean
 }
 
 export interface Backtest {
@@ -253,7 +297,9 @@ export interface Backtest {
   exchange: string
   symbol: string
   timeframe: Timeframe
-  sensitivity: Sensitivity
+  entrySensitivity: EntrySensitivity
+  exitSensitivity: ExitSensitivity
+  capitalMode: CapitalMode
   startTime: string
   endTime: string
   timezone: string
@@ -294,11 +340,60 @@ export interface BacktestTrade {
   initialCapital: number
   finalCapital: number
   exitReason: string
+  exitSensitivity?: ExitSensitivity
+  liquidated?: boolean
   createdAt: string
 }
 
-export interface WsEnvelope<T = unknown> {
-  type: 'snapshot' | 'signal' | 'exit_pending' | 'error'
+export interface RefreshStreamResult {
+  exchange: string
+  symbol: string
+  timeframe: Timeframe
+  price: number
+  updateId: string
+  marketTime: string
+  error?: string
+}
+
+export interface RefreshReport {
+  updateId: string
+  startedAt: string
+  completedAt: string
+  durationMs: number
+  streams: RefreshStreamResult[]
+  errors: string[]
+  snapshotCount: number
+}
+
+export interface RefreshResult {
+  report: RefreshReport
+  snapshots: LiveSnapshot[]
+  markets: MarketPriceSnapshot[]
+  serverTime: string
+}
+
+export interface SignalSummary {
+  totalSignals: number
+  confirmedEntries: number
+  completed: number
+  open: number
+  wins: number
+  losses: number
+  breakeven: number
+  winRate: number
+  totalRealizedPnl: number
+  averageRealizedPnl: number
+  averageWin: number
+  averageLoss: number
+  averageDurationSec: number
+  longSignals: number
+  shortSignals: number
+  liquidated: number
+  totalFees: number
+}
+
+export type WsEnvelope<T = unknown> = {
+  type: 'snapshot' | 'signal' | 'exit_pending' | 'error' | 'refresh'
   exchange?: string
   symbol?: string
   timeframe?: Timeframe

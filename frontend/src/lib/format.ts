@@ -33,6 +33,26 @@ export function fmtSigned(value: number | null | undefined, digits = 2): string 
   return `${value >= 0 ? '+' : ''}${fmtNumber(value, digits)}`
 }
 
+export type TimeDisplayMode = 'local' | 'utc'
+
+// Display-only preference. Timestamps are always stored and transferred as
+// UTC; this never affects calculations or persisted data.
+let timeDisplayMode: TimeDisplayMode = 'local'
+
+export function setTimeDisplayMode(mode: TimeDisplayMode) {
+  timeDisplayMode = mode
+}
+
+export function getTimeDisplayMode(): TimeDisplayMode {
+  return timeDisplayMode
+}
+
+function zoneOptions(): { timeZone?: string; timeZoneName: 'short' } {
+  return timeDisplayMode === 'utc'
+    ? { timeZone: 'UTC', timeZoneName: 'short' }
+    : { timeZoneName: 'short' }
+}
+
 export function fmtDateTime(value: string | null | undefined): string {
   if (!value) return '—'
   const date = new Date(value)
@@ -43,6 +63,7 @@ export function fmtDateTime(value: string | null | undefined): string {
     day: '2-digit',
     hour: '2-digit',
     minute: '2-digit',
+    ...zoneOptions(),
   })
 }
 
@@ -50,7 +71,12 @@ export function fmtTime(value: string | null | undefined): string {
   if (!value) return '—'
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return '—'
-  return date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+  return date.toLocaleTimeString(undefined, {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    ...zoneOptions(),
+  })
 }
 
 export function timeAgo(value: string | null | undefined): string {

@@ -20,6 +20,11 @@ type Config struct {
 	BinanceBaseURL     string
 	BybitBaseURL       string
 	OKXBaseURL         string
+	BinanceWSURL       string
+	BybitWSURL         string
+	OKXWSURL           string
+	MarketStaleAfter   time.Duration
+	RefreshTimeout     time.Duration
 }
 
 func Load() Config {
@@ -35,6 +40,11 @@ func Load() Config {
 		BinanceBaseURL:     strings.TrimRight(env("BINANCE_BASE_URL", "https://api.binance.com"), "/"),
 		BybitBaseURL:       strings.TrimRight(env("BYBIT_BASE_URL", "https://api.bybit.com"), "/"),
 		OKXBaseURL:         strings.TrimRight(env("OKX_BASE_URL", "https://www.okx.com"), "/"),
+		BinanceWSURL:       strings.TrimRight(env("BINANCE_WS_URL", "wss://stream.binance.com:9443"), "/"),
+		BybitWSURL:         strings.TrimRight(env("BYBIT_WS_URL", "wss://stream.bybit.com/v5/public/spot"), "/"),
+		OKXWSURL:           strings.TrimRight(env("OKX_WS_URL", "wss://ws.okx.com:8443/ws/v5/public"), "/"),
+		MarketStaleAfter:   envDuration("MARKET_STALE_AFTER", 30*time.Second),
+		RefreshTimeout:     envDuration("REFRESH_TIMEOUT", 20*time.Second),
 	}
 }
 

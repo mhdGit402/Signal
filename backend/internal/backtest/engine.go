@@ -107,18 +107,19 @@ func (e *Engine) run(ctx context.Context, id uuid.UUID, log *slog.Logger) error 
 	_ = e.store.UpdateBacktestProgress(ctx, id, 3, 0)
 
 	algoCfg := domain.AlgoConfig{
-		Sensitivity:   bt.Sensitivity,
-		RSILength:     bt.RSILength,
-		OpenSmoothing: bt.OpenSmoothing,
-		CTMALength:    bt.CTMALength,
-		CTMAType:      "SMA",
-		UpperBand:     20,
-		UpperExtreme:  30,
-		LowerBand:     -20,
-		LowerExtreme:  -30,
-		Capital:       bt.InitialCapital,
-		Leverage:      bt.Leverage,
-		FeeRate:       bt.FeeRate,
+		EntrySensitivity: bt.EntrySensitivity,
+		ExitSensitivity:  bt.ExitSensitivity,
+		RSILength:        bt.RSILength,
+		OpenSmoothing:    bt.OpenSmoothing,
+		CTMALength:       bt.CTMALength,
+		CTMAType:         "SMA",
+		UpperBand:        20,
+		UpperExtreme:     30,
+		LowerBand:        -20,
+		LowerExtreme:     -30,
+		Capital:          bt.InitialCapital,
+		Leverage:         bt.Leverage,
+		FeeRate:          bt.FeeRate,
 	}
 	if err := algoCfg.Validate(); err != nil {
 		return fmt.Errorf("invalid stored configuration: %w", err)
@@ -195,7 +196,10 @@ func (e *Engine) run(ctx context.Context, id uuid.UUID, log *slog.Logger) error 
 			open.exitPrice = *prevCurrent.ExitPrice
 			open.exitTime = *prevCurrent.ExitTime
 			open.exitCandle = prevCurrent.ExitCandle
-			open.exitReason = "EXIT_SIGNAL"
+			open.exitReason = prevCurrent.ExitReason
+			if open.exitReason == "" {
+				open.exitReason = "EXIT_SIGNAL"
+			}
 			rawTrades = append(rawTrades, *open)
 			open = nil
 		}
@@ -236,61 +240,88 @@ func (e *Engine) run(ctx context.Context, id uuid.UUID, log *slog.Logger) error 
 }
 
 func buildResults(raw []rawTrade, bt domain.Backtest) ([]domain.BacktestTrade, domain.BacktestSummary) {
-	capital := bt.InitialCapital
-	trades := make([]domain.BacktestTrade, 0, len(raw))
-	summary := domain.BacktestSummary{InitialCapital: bt.InitialCapital}
+	mode := bt.CapitalMode
+	if mode == "" {
+		mode = domain.CapitalModeCompound
+	}
+	capital := bt.InitialCapital // running margin in compound mode
+	equity := bt.InitialCapital  // aggregate equity curve
 	peak := bt.InitialCapital
+	trades := make([]domain.BacktestTrade, 0, len(raw))
+	summary := domain.BacktestSummary{InitialCapital: bt.InitialCapital, CapitalMode: mode}
 
-	for i, rt := range raw {
-		if capital <= 0.0000001 {
-			break
-		}
+	var sumNet, sumWinNet, sumLossNet float64
+
+	for _, rt := range raw {
 		if rt.entryPrice <= 0 || rt.exitPrice <= 0 {
 			continue
 		}
-		direction := rt.signal.Direction
-		margin := capital
+		if mode == domain.CapitalModeCompound && capital <= 0.0000001 {
+			summary.TerminatedEarly = true
+			break
+		}
+
+		margin := bt.InitialCapital
+		if mode == domain.CapitalModeCompound {
+			margin = capital
+		}
+		if margin <= 0 {
+			summary.TerminatedEarly = true
+			break
+		}
 		notional := margin * bt.Leverage
 		quantity := notional / rt.entryPrice
 		entryNotional := quantity * rt.entryPrice
 		exitNotional := quantity * rt.exitPrice
 		fees := (entryNotional + exitNotional) * bt.FeeRate
-		gross := direction.Sign() * (rt.exitPrice - rt.entryPrice) * quantity
+		gross := rt.signal.Direction.Sign() * (rt.exitPrice - rt.entryPrice) * quantity
 		net := gross - fees
-		if net < -capital {
-			net = -capital
+		liquidated := false
+		if net <= -margin {
+			net = -margin
+			liquidated = true
 		}
-		finalCapital := capital + net
+		finalCapital := margin + net
 		if finalCapital < 0 {
 			finalCapital = 0
 		}
 		pnlPct := 0.0
-		if capital > 0 {
-			pnlPct = net / capital * 100
+		if margin > 0 {
+			pnlPct = net / margin * 100
 		}
 
+		exitSensitivity := rt.signal.ExitSensitivity
+		if exitSensitivity == "" {
+			exitSensitivity = bt.ExitSensitivity
+		}
+		reason := rt.exitReason
+		if liquidated && reason != "LIQUIDATION" {
+			reason = "LIQUIDATION"
+		}
 		trade := domain.BacktestTrade{
-			BacktestID:     bt.ID,
-			Seq:            len(trades) + 1,
-			Direction:      direction,
-			EntryPrice:     rt.entryPrice,
-			ExitPrice:      rt.exitPrice,
-			EntryTime:      rt.entryTime,
-			ExitTime:       rt.exitTime,
-			EntryCandle:    domain.CandleToMap(rt.entryCandle),
-			ExitCandle:     domain.CandleToMap(rt.exitCandle),
-			Quantity:       quantity,
-			Margin:         margin,
-			Notional:       notional,
-			Leverage:       bt.Leverage,
-			Fees:           fees,
-			GrossPnL:       gross,
-			NetPnL:         net,
-			PnLPct:         pnlPct,
-			InitialCapital: capital,
-			FinalCapital:   finalCapital,
-			ExitReason:     rt.exitReason,
-			CreatedAt:      time.Now().UTC(),
+			BacktestID:      bt.ID,
+			Seq:             len(trades) + 1,
+			Direction:       rt.signal.Direction,
+			EntryPrice:      rt.entryPrice,
+			ExitPrice:       rt.exitPrice,
+			EntryTime:       rt.entryTime,
+			ExitTime:        rt.exitTime,
+			EntryCandle:     domain.CandleToMap(rt.entryCandle),
+			ExitCandle:      domain.CandleToMap(rt.exitCandle),
+			Quantity:        quantity,
+			Margin:          margin,
+			Notional:        notional,
+			Leverage:        bt.Leverage,
+			Fees:            fees,
+			GrossPnL:        gross,
+			NetPnL:          net,
+			PnLPct:          pnlPct,
+			InitialCapital:  margin,
+			FinalCapital:    finalCapital,
+			ExitReason:      reason,
+			ExitSensitivity: exitSensitivity,
+			Liquidated:      liquidated,
+			CreatedAt:       time.Now().UTC(),
 		}
 		trades = append(trades, trade)
 
@@ -300,36 +331,63 @@ func buildResults(raw []rawTrade, bt domain.Backtest) ([]domain.BacktestTrade, d
 		} else {
 			summary.GrossLoss += gross
 		}
+		sumNet += net
 		if net > 0 {
 			summary.Wins++
+			sumWinNet += net
 		} else if net < 0 {
 			summary.Losses++
+			sumLossNet += net
 		} else {
 			summary.Breakeven++
 		}
+		if liquidated {
+			summary.LiquidatedTrades++
+		}
 
-		capital = finalCapital
-		if capital > peak {
-			peak = capital
+		if mode == domain.CapitalModeCompound {
+			capital = finalCapital
+			equity = capital
+		} else {
+			equity += net
+		}
+		if equity > peak {
+			peak = equity
 		}
 		dd := 0.0
 		if peak > 0 {
-			dd = (peak - capital) / peak * 100
+			dd = (peak - equity) / peak * 100
 		}
 		if dd > summary.MaxDrawdownPct {
 			summary.MaxDrawdownPct = dd
 		}
-		_ = i
 	}
 
 	summary.TotalTrades = len(trades)
-	summary.FinalCapital = capital
-	summary.TotalPnL = capital - bt.InitialCapital
+	if mode == domain.CapitalModeCompound {
+		summary.FinalCapital = capital
+	} else {
+		summary.FinalCapital = equity
+	}
+	if summary.FinalCapital < 0 {
+		summary.FinalCapital = 0
+	}
+	summary.TotalPnL = summary.FinalCapital - bt.InitialCapital
 	if bt.InitialCapital > 0 {
 		summary.TotalReturnPct = summary.TotalPnL / bt.InitialCapital * 100
 	}
 	if summary.TotalTrades > 0 {
 		summary.WinRate = float64(summary.Wins) / float64(summary.TotalTrades) * 100
+		summary.AveragePnL = sumNet / float64(summary.TotalTrades)
+	}
+	if summary.Wins > 0 {
+		summary.AverageWin = sumWinNet / float64(summary.Wins)
+	}
+	if summary.Losses > 0 {
+		summary.AverageLoss = sumLossNet / float64(summary.Losses)
+	}
+	if mode == domain.CapitalModeCompound && summary.FinalCapital <= 0.0000001 && summary.TotalTrades < len(raw) {
+		summary.TerminatedEarly = true
 	}
 	if math.IsNaN(summary.TotalReturnPct) {
 		summary.TotalReturnPct = 0

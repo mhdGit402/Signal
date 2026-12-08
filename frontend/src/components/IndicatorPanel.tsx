@@ -8,7 +8,6 @@ function zoneLabel(zone: string, sensitivity?: string) {
   if (zone === 'NEGATIVE') return sensitivity === 'high' ? 'Lower extreme (< −30)' : 'Lower band (−30…−20)'
   return 'Neutral'
 }
-
 export function IndicatorPanel({
   indicators,
   config,
@@ -52,7 +51,7 @@ export function IndicatorPanel({
         subtitle="HARSI zero-median oscillator · CT Volume candle"
         action={
           <Badge tone={indicators.extremeZone === 'POSITIVE' ? 'bear' : indicators.extremeZone === 'NEGATIVE' ? 'bull' : 'neutral'} dot>
-            {zoneLabel(indicators.extremeZone, config?.sensitivity)}
+            {zoneLabel(indicators.extremeZone, config?.entrySensitivity)}
           </Badge>
         }
       />

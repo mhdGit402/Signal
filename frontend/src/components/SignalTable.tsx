@@ -76,7 +76,7 @@ export function SignalTable({
                         <span className="ml-1 text-slate-500">· {signal.timeframe}</span>
                       </div>
                       <div className="text-[10px] uppercase tracking-wide text-slate-600">
-                        {signal.exchange} · {signal.sensitivity}
+                        {signal.exchange} · E {signal.entrySensitivity} · X {signal.exitSensitivity}
                       </div>
                     </div>
                   </div>

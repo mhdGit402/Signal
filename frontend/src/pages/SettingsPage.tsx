@@ -29,14 +29,14 @@ import {
 } from '@/components/ui'
 
 const EXCHANGES = ['binance', 'bybit', 'okx']
-const SYMBOLS = ['BTCUSDT', 'SOLUSDT']
 const TIMEFRAMES: Timeframe[] = ['1m', '5m', '15m']
 
 interface LiveForm {
   exchange: string
   symbol: string
   timeframes: Timeframe[]
-  sensitivity: 'regular' | 'high'
+  entrySensitivity: 'regular' | 'high'
+  exitSensitivity: 'regular' | 'extreme'
   rsiLength: string
   openSmoothing: string
   ctMaLength: string
@@ -56,7 +56,8 @@ function toForm(config: LiveConfig): LiveForm {
     exchange: config.exchange || 'binance',
     symbol: config.symbol || 'BTCUSDT',
     timeframes: (config.timeframes as Timeframe[]) ?? ['1m', '5m', '15m'],
-    sensitivity: config.sensitivity === 'high' ? 'high' : 'regular',
+    entrySensitivity: config.entrySensitivity === 'high' ? 'high' : 'regular',
+    exitSensitivity: config.exitSensitivity === 'extreme' ? 'extreme' : 'regular',
     rsiLength: String(config.rsiLength ?? 10),
     openSmoothing: String(config.openSmoothing ?? 5),
     ctMaLength: String(config.ctMaLength ?? 30),
@@ -77,7 +78,8 @@ function fromForm(form: LiveForm): LiveConfig {
     exchange: form.exchange,
     symbol: form.symbol.trim().toUpperCase(),
     timeframes: form.timeframes,
-    sensitivity: form.sensitivity,
+    entrySensitivity: form.entrySensitivity,
+    exitSensitivity: form.exitSensitivity,
     rsiLength: Number(form.rsiLength),
     openSmoothing: Number(form.openSmoothing),
     ctMaLength: Number(form.ctMaLength),
@@ -123,6 +125,7 @@ export function SettingsPage() {
   const [form, setForm] = useState<LiveForm | null>(null)
   const [original, setOriginal] = useState<LiveForm | null>(null)
   const [exchanges, setExchanges] = useState<Exchange[]>([])
+  const [symbols, setSymbols] = useState<string[]>(['BTCUSDT', 'SOLUSDT'])
   const [status, setStatus] = useState<LiveStatus | null>(null)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
@@ -132,14 +135,17 @@ export function SettingsPage() {
 
   useEffect(() => {
     let active = true
-    Promise.all([api.getLiveConfig(), api.exchanges(), api.liveStatus()])
-      .then(([configResponse, exchangeResponse, statusResponse]) => {
+    Promise.all([api.getLiveConfig(), api.exchanges(), api.liveStatus(), api.markets()])
+      .then(([configResponse, exchangeResponse, statusResponse, marketResponse]) => {
         if (!active) return
         const next = toForm(configResponse.data)
         setForm(next)
         setOriginal(next)
         setExchanges(exchangeResponse.data ?? [])
         setStatus(statusResponse)
+        setSymbols((previous) =>
+          Array.from(new Set([...previous, ...marketResponse.data.map((market) => market.symbol)])).sort(),
+        )
       })
       .catch((err: unknown) => {
         if (active) setError(err instanceof Error ? err.message : 'Failed to load settings')
@@ -287,7 +293,7 @@ export function SettingsPage() {
                 </Field>
                 <Field label="Symbol">
                   <Select value={form.symbol} onChange={(event) => update('symbol', event.target.value)}>
-                    {SYMBOLS.map((symbol) => (
+                    {[...new Set([...symbols, form.symbol])].sort().map((symbol) => (
                       <option key={symbol} value={symbol}>
                         {symbol}
                       </option>
@@ -321,15 +327,26 @@ export function SettingsPage() {
               </Field>
 
               <div className="grid gap-3 sm:grid-cols-2">
-                <Field label="Sensitivity">
+                <Field label="Entry sensitivity">
                   <Select
-                    value={form.sensitivity}
-                    onChange={(event) => update('sensitivity', event.target.value as 'regular' | 'high')}
+                    value={form.entrySensitivity}
+                    onChange={(event) => update('entrySensitivity', event.target.value as 'regular' | 'high')}
                   >
                     <option value="regular">Regular — enter the 20…30 band</option>
                     <option value="high">High — cross beyond ±30</option>
                   </Select>
                 </Field>
+                <Field label="Exit sensitivity">
+                  <Select
+                    value={form.exitSensitivity}
+                    onChange={(event) => update('exitSensitivity', event.target.value as 'regular' | 'extreme')}
+                  >
+                    <option value="regular">Regular — wait for reverted-colour candle</option>
+                    <option value="extreme">Extreme — exit on first opposite-extreme touch</option>
+                  </Select>
+                </Field>
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2">
                 <Field label="Model evaluation">
                   <Select value={form.dataMode} onChange={(event) => update('dataMode', event.target.value)}>
                     <option value="candle_close">Closed candle</option>
@@ -420,8 +437,9 @@ export function SettingsPage() {
                   </Field>
                 </div>
                 <p className="mt-2 text-[11px] leading-relaxed text-slate-500">
-                  Regular sensitivity requires the oscillator to <em>enter</em> the band. High sensitivity requires a
-                  complete cross beyond the extreme. Exit extremes always use the outer threshold.
+                  Entry sensitivity controls only how a setup is entered: regular requires the oscillator to <em>enter</em>{' '}
+                  the band, high requires a complete cross beyond the extreme. Exit sensitivity is independent: extreme
+                  closes on the first opposite-extreme touch, regular waits for the reverted-colour candle.
                 </p>
               </div>
 
@@ -570,6 +588,11 @@ export function SettingsPage() {
                     </span>
                     <span className="flex items-center gap-2">
                       <span className="font-mono text-slate-500">{fmtNumber(stream.price, 2)}</span>
+                      {stream.marketStale && (
+                        <span className="rounded-full bg-warn/15 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-warn">
+                          stale
+                        </span>
+                      )}
                       <span className={cn('rounded-full px-1.5 py-0.5 text-[9px] font-semibold uppercase', stream.hasError ? 'bg-warn/15 text-warn' : 'bg-accent-500/10 text-accent-400')}>
                         {titleCase(stream.state)}
                       </span>

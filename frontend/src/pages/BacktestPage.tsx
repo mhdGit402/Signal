@@ -44,13 +44,14 @@ import {
 
 const TIMEFRAMES: Timeframe[] = ['1m', '5m', '15m']
 const EXCHANGES = ['binance', 'bybit', 'okx']
-const SYMBOLS = ['BTCUSDT', 'SOLUSDT']
 
 interface FormState {
   initialCapital: string
   symbol: string
   exchange: string
-  sensitivity: 'regular' | 'high'
+  entrySensitivity: 'regular' | 'high'
+  exitSensitivity: 'regular' | 'extreme'
+  capitalMode: 'compound' | 'independent'
   timeframe: Timeframe
   startTime: string
   endTime: string
@@ -80,7 +81,9 @@ function defaultForm(): FormState {
     initialCapital: '10000',
     symbol: 'BTCUSDT',
     exchange: 'binance',
-    sensitivity: 'regular',
+    entrySensitivity: 'regular',
+    exitSensitivity: 'regular',
+    capitalMode: 'compound',
     timeframe: '1m',
     startTime: dateDaysAgo(30),
     endTime: toDateTimeInput(new Date()),
@@ -99,7 +102,9 @@ function formFromConfig(config: BacktestConfig): FormState {
     initialCapital: String(config.initialCapital ?? 10000),
     symbol: config.symbol || fallback.symbol,
     exchange: config.exchange || fallback.exchange,
-    sensitivity: config.sensitivity === 'high' ? 'high' : 'regular',
+    entrySensitivity: config.entrySensitivity === 'high' ? 'high' : 'regular',
+    exitSensitivity: config.exitSensitivity === 'extreme' ? 'extreme' : 'regular',
+    capitalMode: config.capitalMode === 'independent' ? 'independent' : 'compound',
     timeframe: (config.timeframe as Timeframe) || fallback.timeframe,
     startTime: localInput(config.startTime) || fallback.startTime,
     endTime: localInput(config.endTime) || fallback.endTime,
@@ -117,7 +122,9 @@ function configFromForm(form: FormState): BacktestConfig {
     initialCapital: Number(form.initialCapital),
     symbol: form.symbol.trim().toUpperCase(),
     exchange: form.exchange,
-    sensitivity: form.sensitivity,
+    entrySensitivity: form.entrySensitivity,
+    exitSensitivity: form.exitSensitivity,
+    capitalMode: form.capitalMode,
     timeframe: form.timeframe,
     startTime: form.startTime,
     endTime: form.endTime,
@@ -178,6 +185,7 @@ export function BacktestPage() {
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [reference, setReference] = useState(0)
+  const [symbols, setSymbols] = useState<string[]>(['BTCUSDT', 'SOLUSDT'])
 
   const loadList = useCallback(async () => {
     try {
@@ -192,11 +200,14 @@ export function BacktestPage() {
 
   useEffect(() => {
     let active = true
-    Promise.all([api.getBacktestPreset(), api.backtests({ limit: 50 })])
-      .then(([preset, list]) => {
+    Promise.all([api.getBacktestPreset(), api.backtests({ limit: 50 }), api.markets()])
+      .then(([preset, list, marketResponse]) => {
         if (!active) return
         setForm(formFromConfig(preset.data))
         setBacktests(list.data ?? [])
+        setSymbols((previous) =>
+          Array.from(new Set([...previous, ...marketResponse.data.map((market) => market.symbol)])).sort(),
+        )
       })
       .catch((err: unknown) => {
         if (active) setError(err instanceof Error ? err.message : 'Failed to load backtest workspace')
@@ -380,7 +391,7 @@ export function BacktestPage() {
                 </Field>
                 <Field label="Symbol">
                   <Select value={form.symbol} onChange={(event) => update('symbol', event.target.value)}>
-                    {SYMBOLS.map((symbol) => (
+                    {[...new Set([...symbols, form.symbol])].sort().map((symbol) => (
                       <option key={symbol} value={symbol}>
                         {symbol}
                       </option>
@@ -399,13 +410,31 @@ export function BacktestPage() {
                     ))}
                   </Select>
                 </Field>
-                <Field label="Sensitivity">
+                <Field label="Entry sensitivity">
                   <Select
-                    value={form.sensitivity}
-                    onChange={(event) => update('sensitivity', event.target.value as 'regular' | 'high')}
+                    value={form.entrySensitivity}
+                    onChange={(event) => update('entrySensitivity', event.target.value as 'regular' | 'high')}
                   >
                     <option value="regular">Regular (band entry)</option>
                     <option value="high">High (cross beyond)</option>
+                  </Select>
+                </Field>
+                <Field label="Exit sensitivity">
+                  <Select
+                    value={form.exitSensitivity}
+                    onChange={(event) => update('exitSensitivity', event.target.value as 'regular' | 'extreme')}
+                  >
+                    <option value="regular">Regular (reverted candle)</option>
+                    <option value="extreme">Extreme (first touch)</option>
+                  </Select>
+                </Field>
+                <Field label="Capital mode">
+                  <Select
+                    value={form.capitalMode}
+                    onChange={(event) => update('capitalMode', event.target.value as 'compound' | 'independent')}
+                  >
+                    <option value="compound">Shared / compounding</option>
+                    <option value="independent">Independent per trade</option>
                   </Select>
                 </Field>
                 <Field label="Start" hint="local">
@@ -423,6 +452,12 @@ export function BacktestPage() {
                   />
                 </Field>
               </div>
+
+              <p className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-3 text-[11px] leading-relaxed text-slate-500">
+                {form.capitalMode === 'independent'
+                  ? 'Independent: every trade receives the full initial capital. Losses and liquidations do not stop the run; the summary aggregates all trades.'
+                  : 'Shared / compounding: one capital pool is carried trade to trade. The run stops and is marked terminated if the account is liquidated or capital is exhausted.'}
+              </p>
 
               <Field label="Timezone" hint="IANA name">
                 <Input value={form.timezone} onChange={(event) => update('timezone', event.target.value)} />
@@ -589,7 +624,8 @@ export function BacktestPage() {
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="text-lg font-semibold tracking-tight text-white">
-                {selected.symbol} · {selected.timeframe} · {selected.sensitivity}
+                {selected.symbol} · {selected.timeframe} · {selected.entrySensitivity}/{selected.exitSensitivity} ·{' '}
+                {selected.capitalMode}
               </h2>
               <p className="text-xs text-slate-500">
                 {selected.exchange} · {fmtDateTime(selected.startTime)} → {fmtDateTime(selected.endTime)} ·{' '}
@@ -677,6 +713,12 @@ export function BacktestPage() {
                       <Row label="Max drawdown" value={`${fmtNumber(summary.maxDrawdownPct, 1)}%`} tone="bear" />
                       <Row label="Leverage" value={`${fmtNumber(selected.leverage, 1)}×`} />
                       <Row label="Fee rate" value={`${(selected.feeRate * 100).toFixed(3)}%`} />
+                      <Row label="Capital mode" value={titleCase(selected.capitalMode)} />
+                      <Row label="Entry / exit" value={`${selected.entrySensitivity} / ${selected.exitSensitivity}`} />
+                      <Row label="Avg PnL" value={fmtSigned(summary.averagePnl ?? 0, 2)} />
+                      <Row label="Avg win / loss" value={`${fmtSigned(summary.averageWin ?? 0, 2)} / ${fmtSigned(summary.averageLoss ?? 0, 2)}`} />
+                      <Row label="Liquidated" value={`${summary.liquidatedTrades ?? 0}`} tone={(summary.liquidatedTrades ?? 0) > 0 ? 'bear' : 'neutral'} />
+                      {summary.terminatedEarly && <Row label="Terminated" value="capital exhausted" tone="warn" />}
                       <Row label="Indicators" value={`RSI ${selected.rsiLength} · smooth ${selected.openSmoothing} · CT ${selected.ctMaLength}`} />
                       <Row label="Completed" value={fmtDateTime(selected.completedAt)} />
                     </CardBody>
@@ -693,7 +735,7 @@ export function BacktestPage() {
                     <EmptyState title="No trades in this range" description="The state machine did not complete any setups over the selected candles." />
                   ) : (
                     <div className="overflow-x-auto">
-                      <table className="w-full min-w-[1040px] border-collapse text-sm">
+                      <table className="w-full min-w-[1120px] border-collapse text-sm">
                         <thead>
                           <tr className="border-b border-white/[0.06] text-left text-[10px] uppercase tracking-[0.1em] text-slate-500">
                             <th className="px-4 py-2.5 font-semibold">#</th>
@@ -705,6 +747,7 @@ export function BacktestPage() {
                             <th className="px-4 py-2.5 text-right font-semibold">Net PnL</th>
                             <th className="px-4 py-2.5 text-right font-semibold">Return</th>
                             <th className="px-4 py-2.5 text-right font-semibold">Capital</th>
+                            <th className="px-4 py-2.5 font-semibold">Exit sens.</th>
                             <th className="px-4 py-2.5 font-semibold">Exit reason</th>
                           </tr>
                         </thead>
@@ -748,7 +791,15 @@ export function BacktestPage() {
                               <td className="px-4 py-2.5 text-right font-mono text-xs tabular-nums text-slate-300">
                                 {fmtNumber(trade.finalCapital, 2)}
                               </td>
-                              <td className="px-4 py-2.5 text-[11px] text-slate-500">{titleCase(trade.exitReason)}</td>
+                              <td className="px-4 py-2.5">
+                                <Badge tone={trade.exitSensitivity === 'extreme' ? 'warn' : 'neutral'}>
+                                  {trade.exitSensitivity ?? '—'}
+                                </Badge>
+                              </td>
+                              <td className="px-4 py-2.5 text-[11px] text-slate-500">
+                                <div>{titleCase(trade.exitReason)}</div>
+                                {trade.liquidated && <div className="text-[10px] font-semibold uppercase text-bear">liquidated</div>}
+                              </td>
                             </tr>
                           ))}
                         </tbody>

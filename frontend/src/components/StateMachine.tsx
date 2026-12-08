@@ -46,8 +46,8 @@ export function StateMachine({ state, status }: { state: SignalState; status?: S
 
   const current = activeIndex(state)
   return (
-    <div className="rounded-xl border border-white/[0.07] bg-white/[0.02] p-4">
-      <div className="flex items-center">
+    <div className="rounded-xl border border-white/[0.07] bg-white/[0.02] p-3 sm:p-4">
+      <div className="flex min-w-[360px] items-center overflow-x-auto sm:min-w-0">
         {steps.map((step, index) => {
           const done = current > index
           const active = current === index
@@ -66,7 +66,7 @@ export function StateMachine({ state, status }: { state: SignalState; status?: S
                 </div>
                 <span
                   className={cn(
-                    'whitespace-nowrap text-[10px] font-semibold uppercase tracking-wide',
+                    'whitespace-nowrap text-[9px] font-semibold uppercase tracking-wide sm:text-[10px]',
                     active ? 'text-accent-400' : done ? 'text-slate-400' : 'text-slate-600',
                   )}
                 >

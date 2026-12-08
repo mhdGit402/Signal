@@ -17,7 +17,7 @@ const sections = [
   { id: 'overview', label: 'Overview' },
   { id: 'indicators', label: 'Indicator math' },
   { id: 'state-machine', label: 'State machine' },
-  { id: 'sensitivity', label: 'Sensitivity' },
+  { id: 'sensitivity', label: 'Entry & exit sensitivity' },
   { id: 'backtesting', label: 'Backtesting' },
   { id: 'live', label: 'Live engine' },
   { id: 'api', label: 'API & WebSocket' },
@@ -220,11 +220,11 @@ priceBelow  = close < priceEMA`}</Formula>
             </p>
           </Section>
 
-          <Section id="sensitivity" title="Sensitivity" icon={<Layers className="h-4 w-4 text-warn" />}>
-            <div className="grid gap-3 sm:grid-cols-2">
+          <Section id="sensitivity" title="Entry & exit sensitivity" icon={<Layers className="h-4 w-4 text-warn" />}>
+            <div className="grid gap-3 sm:grid-cols-3">
               <div className="rounded-xl border border-white/[0.07] bg-white/[0.02] p-3">
                 <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
-                  <span className="h-1.5 w-1.5 rounded-full bg-accent-400" /> Regular
+                  <span className="h-1.5 w-1.5 rounded-full bg-accent-400" /> Entry — regular
                 </div>
                 <p className="mt-1 text-[11px] leading-relaxed text-slate-500">
                   Arms a SHORT when the oscillator <em>enters</em> the upper band (default +20 to +30), and a LONG when
@@ -234,16 +234,27 @@ priceBelow  = close < priceEMA`}</Formula>
               </div>
               <div className="rounded-xl border border-white/[0.07] bg-white/[0.02] p-3">
                 <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
-                  <span className="h-1.5 w-1.5 rounded-full bg-warn" /> High
+                  <span className="h-1.5 w-1.5 rounded-full bg-warn" /> Entry — high
                 </div>
                 <p className="mt-1 text-[11px] leading-relaxed text-slate-500">
                   Arms a setup only on a complete cross beyond the outer threshold: above +30 for a SHORT, below −30 for
                   a LONG. Touching exactly ±30 does not qualify.
                 </p>
               </div>
+              <div className="rounded-xl border border-white/[0.07] bg-white/[0.02] p-3">
+                <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
+                  <span className="h-1.5 w-1.5 rounded-full bg-info" /> Exit — regular / extreme
+                </div>
+                <p className="mt-1 text-[11px] leading-relaxed text-slate-500">
+                  Regular waits for the opposite extreme followed by a reverted-colour closed candle. Extreme closes on
+                  the first opposite-extreme touch — live price is checked intrabar and the exit is recorded exactly
+                  once.
+                </p>
+              </div>
             </div>
             <p className="text-slate-400">
-              Exit extremes always use the outer threshold, regardless of sensitivity, matching the source logic.
+              Entry and exit sensitivity are independent settings, persisted per signal and per backtest trade. Changing
+              one never alters the other, and entry conditions are never relaxed by the exit rule.
             </p>
           </Section>
 
@@ -267,9 +278,10 @@ netPnl    = grossPnl - fees`}</Formula>
               <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-3">
                 <div className="text-xs font-semibold text-slate-200">Accounting</div>
                 <ul className="mt-1 space-y-1 text-[11px] leading-relaxed text-slate-500">
-                  <li>• Compounding: each trade uses the full current capital as margin.</li>
+                  <li>• Compound: each trade uses the full current capital as margin.</li>
+                  <li>• Independent: each trade receives the same initial capital and the run continues after losers.</li>
                   <li>• Fees are charged on both entry and exit notional.</li>
-                  <li>• Capital is floored at zero; the run stops trading once wiped out.</li>
+                  <li>• Compounding stops at liquidation/capital exhaustion; independent aggregates all trades.</li>
                   <li>• An open position is force-closed at the final candle (END_OF_PERIOD).</li>
                   <li>• Equity curve, max drawdown and every trade are persisted.</li>
                 </ul>
@@ -283,8 +295,9 @@ netPnl    = grossPnl - fees`}</Formula>
           <Section id="live" title="Live engine" icon={<Terminal className="h-4 w-4 text-accent-400" />}>
             <p>
               Three exchanges × the configured symbol set × three timeframes produce the live stream grid. Each stream
-              fetches recent closed candles on startup, replays them through the shared indicators, then polls for new
-              closed candles. Snapshots are cached and pushed over WebSocket as they change.
+              opens a resilient exchange WebSocket for continuous prices and confirmed candles, recovers gaps over REST,
+              then evaluates the shared indicators without waiting for a page refresh. Snapshots are cached and pushed
+              over WebSocket as they change.
             </p>
             <ul className="list-disc space-y-1 pl-5 text-[13px] text-slate-400">
               <li>Closed candles drive entries, exits and invalidation.</li>
@@ -357,8 +370,8 @@ netPnl    = grossPnl - fees`}</Formula>
                 Project defaults are RSI 10 / smoothing 5 / CT MA 30, overriding the Pine source defaults of 14 / 1 / 20.
               </li>
               <li>
-                Regular sensitivity requires <em>entering</em> the band; an oscillator that merely exceeds 30 does not
-                arm a regular setup.
+                Regular entry sensitivity requires <em>entering</em> the band; an oscillator that merely exceeds 30 does
+                not arm a regular setup. Exit sensitivity is configured separately and never changes entry conditions.
               </li>
               <li>
                 The exit reversal may not complete on the same candle as the exit extreme; the next candle must confirm.

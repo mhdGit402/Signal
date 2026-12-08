@@ -31,6 +31,16 @@ func (s *IndicatorSet) Update(c domain.Candle) Snapshot {
 	return Snapshot{HARSI: h, CT: ct}
 }
 
+// Preview computes indicators for an incomplete candle without mutating the
+// confirmed-candle state. It is used only for intrabar display and the
+// real-time extreme exit rule; entry and regular-exit rules keep using
+// confirmed candles exclusively.
+func (s *IndicatorSet) Preview(c domain.Candle) Snapshot {
+	h := s.HARSI.Clone().Update(c.High, c.Low, c.Close)
+	ct := s.CT.Clone().Update(c.Open, c.High, c.Low, c.Close, c.Volume)
+	return Snapshot{HARSI: h, CT: ct}
+}
+
 func InputFrom(c domain.Candle, snap Snapshot) algorithm.Input {
 	return algorithm.Input{
 		Candle:     c,

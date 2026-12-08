@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -19,15 +20,20 @@ func (s *Server) getLiveStatus(c *gin.Context) {
 	summary := make([]gin.H, 0, len(snapshots))
 	for _, snap := range snapshots {
 		summary = append(summary, gin.H{
-			"exchange":  snap.Exchange,
-			"symbol":    snap.Symbol,
-			"timeframe": snap.Timeframe,
-			"price":     snap.Price,
-			"state":     snap.State,
-			"updatedAt": snap.UpdatedAt,
-			"hasError":  snap.Error != "",
-			"error":     snap.Error,
-			"direction": snap.Direction,
+			"exchange":         snap.Exchange,
+			"symbol":           snap.Symbol,
+			"timeframe":        snap.Timeframe,
+			"price":            snap.Price,
+			"state":            snap.State,
+			"updatedAt":        snap.UpdatedAt,
+			"hasError":         snap.Error != "",
+			"error":            snap.Error,
+			"direction":        snap.Direction,
+			"updateId":         snap.UpdateID,
+			"marketStale":      snap.MarketStale,
+			"marketTime":       snap.Market.MarketTime,
+			"connectionStatus": snap.Market.ConnectionStatus,
+			"source":           snap.Market.Source,
 		})
 	}
 	c.JSON(http.StatusOK, gin.H{
@@ -36,6 +42,32 @@ func (s *Server) getLiveStatus(c *gin.Context) {
 		"streams":      summary,
 		"count":        len(summary),
 		"serverTime":   time.Now().UTC(),
+	})
+}
+
+// getMarketPrices exposes the single authoritative latest price per symbol.
+func (s *Server) getMarketPrices(c *gin.Context) {
+	rows := s.live.Markets()
+	c.JSON(http.StatusOK, gin.H{"data": rows, "serverTime": time.Now().UTC()})
+}
+
+// refreshLive runs one full application-wide refresh cycle. Duplicate
+// concurrent calls share the in-flight cycle.
+func (s *Server) refreshLive(c *gin.Context) {
+	timeout := s.cfg.RefreshTimeout
+	if timeout <= 0 {
+		timeout = 20 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
+	defer cancel()
+	report := s.live.Refresh(ctx)
+	c.JSON(http.StatusOK, gin.H{
+		"data": gin.H{
+			"report":     report,
+			"snapshots":  s.live.Snapshots(),
+			"markets":    s.live.Markets(),
+			"serverTime": time.Now().UTC(),
+		},
 	})
 }
 
@@ -120,34 +152,38 @@ func (s *Server) createBacktest(c *gin.Context) {
 	}
 
 	bt := domain.Backtest{
-		Status:         "pending",
-		Exchange:       strings.ToLower(body.Exchange),
-		Symbol:         strings.ToUpper(body.Symbol),
-		Timeframe:      body.Timeframe,
-		Sensitivity:    body.Sensitivity,
-		StartTime:      start,
-		EndTime:        end,
-		Timezone:       body.Timezone,
-		InitialCapital: body.InitialCapital,
-		Leverage:       body.Leverage,
-		FeeRate:        body.FeeRate,
-		RSILength:      body.RSILength,
-		OpenSmoothing:  body.OpenSmoothing,
-		CTMALength:     body.CTMALength,
+		Status:           "pending",
+		Exchange:         strings.ToLower(body.Exchange),
+		Symbol:           strings.ToUpper(body.Symbol),
+		Timeframe:        body.Timeframe,
+		EntrySensitivity: body.EntrySensitivity,
+		ExitSensitivity:  body.ExitSensitivity,
+		CapitalMode:      body.CapitalMode,
+		StartTime:        start,
+		EndTime:          end,
+		Timezone:         body.Timezone,
+		InitialCapital:   body.InitialCapital,
+		Leverage:         body.Leverage,
+		FeeRate:          body.FeeRate,
+		RSILength:        body.RSILength,
+		OpenSmoothing:    body.OpenSmoothing,
+		CTMALength:       body.CTMALength,
 		ConfigSnapshot: map[string]any{
-			"initialCapital": body.InitialCapital,
-			"symbol":         strings.ToUpper(body.Symbol),
-			"exchange":       strings.ToLower(body.Exchange),
-			"sensitivity":    body.Sensitivity,
-			"timeframe":      body.Timeframe,
-			"startTime":      start.Format(time.RFC3339),
-			"endTime":        end.Format(time.RFC3339),
-			"timezone":       body.Timezone,
-			"leverage":       body.Leverage,
-			"feeRate":        body.FeeRate,
-			"ctMaLength":     body.CTMALength,
-			"rsiLength":      body.RSILength,
-			"openSmoothing":  body.OpenSmoothing,
+			"initialCapital":   body.InitialCapital,
+			"symbol":           strings.ToUpper(body.Symbol),
+			"exchange":         strings.ToLower(body.Exchange),
+			"entrySensitivity": body.EntrySensitivity,
+			"exitSensitivity":  body.ExitSensitivity,
+			"capitalMode":      body.CapitalMode,
+			"timeframe":        body.Timeframe,
+			"startTime":        start.Format(time.RFC3339),
+			"endTime":          end.Format(time.RFC3339),
+			"timezone":         body.Timezone,
+			"leverage":         body.Leverage,
+			"feeRate":          body.FeeRate,
+			"ctMaLength":       body.CTMALength,
+			"rsiLength":        body.RSILength,
+			"openSmoothing":    body.OpenSmoothing,
 		},
 	}
 	if err := s.store.CreateBacktest(c.Request.Context(), &bt); err != nil {

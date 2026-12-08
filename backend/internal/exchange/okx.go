@@ -16,6 +16,7 @@ import (
 
 type OKX struct {
 	client *httpClient
+	wsBase string
 	log    *slog.Logger
 
 	tickerMu   sync.Mutex
@@ -23,9 +24,13 @@ type OKX struct {
 	tickerData map[string]domain.Ticker
 }
 
-func NewOKX(baseURL string, timeout time.Duration, log *slog.Logger) *OKX {
+func NewOKX(baseURL, wsURL string, timeout time.Duration, log *slog.Logger) *OKX {
+	if wsURL == "" {
+		wsURL = "wss://ws.okx.com:8443/ws/v5/public"
+	}
 	return &OKX{
 		client:     newHTTPClient("okx", []string{baseURL}, 150*time.Millisecond, timeout, log),
+		wsBase:     wsURL,
 		log:        log.With("exchange", "okx"),
 		tickerData: map[string]domain.Ticker{},
 	}

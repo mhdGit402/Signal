@@ -356,6 +356,39 @@ func (c *CTVolume) Last() CTVolumeOutput { return c.last }
 
 // ExtremeZone classifies a value against the configured sensitivity bands. It
 // is used for display and for the "opposite extreme" invalidation check.
+// Clone returns a deep copy of the RSI state.
+func (r *RSI) Clone() *RSI { c := *r; return &c }
+
+// Clone returns a deep copy of the EMA state.
+func (e *EMA) Clone() *EMA { c := *e; return &c }
+
+// Clone returns a deep copy of the SMA state, including its ring buffer.
+func (s *SMA) Clone() *SMA {
+	c := *s
+	c.buf = append([]float64(nil), s.buf...)
+	return &c
+}
+
+// Clone returns a deep copy of the HARSI state. The live manager uses a clone to
+// evaluate provisional (intrabar) oscillator values without mutating confirmed
+// candle state.
+func (h *HARSI) Clone() *HARSI {
+	c := *h
+	c.rsiClose = h.rsiClose.Clone()
+	c.rsiHigh = h.rsiHigh.Clone()
+	c.rsiLow = h.rsiLow.Clone()
+	return &c
+}
+
+// Clone returns a deep copy of the CT Volume state.
+func (c *CTVolume) Clone() *CTVolume {
+	out := *c
+	out.volSMA = c.volSMA.Clone()
+	out.volEMA = c.volEMA.Clone()
+	out.priceEMA = c.priceEMA.Clone()
+	return &out
+}
+
 func ExtremeZone(value float64, sensitivity string, upperBand, upperExtreme, lowerBand, lowerExtreme float64) string {
 	if strings.EqualFold(sensitivity, "high") {
 		if value > upperExtreme {
