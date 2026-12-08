@@ -1151,9 +1151,6 @@ func (m *Manager) persistSignalsLocked(ctx context.Context, task streamTask, ss 
 	}
 }
 
-// persistSetupsLocked writes the developing setups of a stream so a restart can
-// continue them. Only non-terminal setups are written; terminal ones are kept by
-// the signal they produced and by the audit row itself.
 // developingSetups dereferences the engine's setup pointers for the snapshot.
 func developingSetups(list []*domain.Setup) []domain.Setup {
 	out := make([]domain.Setup, 0, len(list))
@@ -1166,6 +1163,9 @@ func developingSetups(list []*domain.Setup) []domain.Setup {
 	return out
 }
 
+// persistSetupsLocked writes the developing setups of a stream so a restart can
+// continue them. Only non-terminal setups are written; terminal ones are kept by
+// the signal they produced and by the audit row itself.
 func (m *Manager) persistSetupsLocked(ctx context.Context, ss *streamRuntime) {
 	if m.store == nil {
 		return

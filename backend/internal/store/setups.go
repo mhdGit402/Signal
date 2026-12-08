@@ -9,7 +9,9 @@ import (
 	"github.com/signal-platform/backend/internal/domain"
 )
 
-const setupColumns = `id, exchange, symbol, timeframe, direction, state,
+// setupSelectColumns is the SELECT list. COALESCE may only appear here: an
+// INSERT column list takes bare column names.
+const setupSelectColumns = `id, exchange, symbol, timeframe, direction, state,
 	COALESCE(entry_sensitivity,''), COALESCE(exit_sensitivity,''),
 	created_at, updated_at,
 	extreme_time, COALESCE(extreme_zone,''), extreme_value,
@@ -17,6 +19,17 @@ const setupColumns = `id, exchange, symbol, timeframe, direction, state,
 	ema_time, ema_price, ema_value,
 	COALESCE(calculation_mode,''), signal_id, COALESCE(invalidation_reason,''),
 	source_event_time, COALESCE(session_id,'')`
+
+// setupInsertColumns is the INSERT column list: bare names, in the same order as
+// setupSelectColumns.
+const setupInsertColumns = `id, exchange, symbol, timeframe, direction, state,
+	entry_sensitivity, exit_sensitivity,
+	created_at, updated_at,
+	extreme_time, extreme_zone, extreme_value,
+	reversal_time, reversal_color, reversal_value,
+	ema_time, ema_price, ema_value,
+	calculation_mode, signal_id, invalidation_reason,
+	source_event_time, session_id`
 
 func scanSetup(row interface{ Scan(...any) error }) (domain.Setup, error) {
 	var st domain.Setup
@@ -46,7 +59,7 @@ func (s *Store) UpsertSetup(ctx context.Context, st *domain.Setup) error {
 	if st == nil || st.ID == uuid.Nil {
 		return nil
 	}
-	_, err := s.pool.Exec(ctx, `INSERT INTO setups (`+setupColumns+`)
+	_, err := s.pool.Exec(ctx, `INSERT INTO setups (`+setupInsertColumns+`)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,
 			$20,$21,$22,$23,$24,$25)
 		ON CONFLICT (id) DO UPDATE SET
@@ -82,7 +95,7 @@ func (s *Store) UpsertSetup(ctx context.Context, st *domain.Setup) error {
 // DevelopingSetups returns every setup that has not reached a terminal state,
 // oldest first, so recovery can continue them in the order they formed.
 func (s *Store) DevelopingSetups(ctx context.Context) ([]domain.Setup, error) {
-	rows, err := s.pool.Query(ctx, `SELECT `+setupColumns+` FROM setups
+	rows, err := s.pool.Query(ctx, `SELECT `+setupSelectColumns+` FROM setups
 		WHERE state NOT IN ($1,$2) ORDER BY created_at`,
 		string(domain.SetupInvalidated), string(domain.SetupExpired))
 	if err != nil {
@@ -107,7 +120,7 @@ func (s *Store) SetupsFor(ctx context.Context, exchange, symbol, timeframe strin
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	rows, err := s.pool.Query(ctx, `SELECT `+setupColumns+` FROM setups
+	rows, err := s.pool.Query(ctx, `SELECT `+setupSelectColumns+` FROM setups
 		WHERE exchange=$1 AND symbol=$2 AND timeframe=$3
 		ORDER BY created_at DESC LIMIT $4`, exchange, symbol, timeframe, limit)
 	if err != nil {
