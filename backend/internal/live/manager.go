@@ -965,8 +965,8 @@ func (m *Manager) evaluateLocked(ctx context.Context, task streamTask, ss *strea
 		Comparison:       comparison,
 		ProvisionalState: provState,
 		State:            ss.engine.State(),
-		RecentSignals:    recent,
-		DevelopingSetups: developingSetups(ss.engine.Setups()),
+		RecentSignals:    nonNilSignals(recent),
+		DevelopingSetups: nonNilSetups(developingSetups(ss.engine.Setups())),
 		ExitPending:      exitPending,
 		ForwardOnly:      m.forwardOnlyInfo(ss),
 		UpdatedAt:        now,
@@ -1434,6 +1434,24 @@ func cloneSignal(s *domain.Signal) *domain.Signal {
 		return nil
 	}
 	return &out
+}
+
+// nonNilSignals keeps the snapshot contract stable for the panel: a stream with
+// no signal in the window publishes an empty list, never null. The frontend
+// iterates this array unconditionally.
+func nonNilSignals(in []domain.Signal) []domain.Signal {
+	if in == nil {
+		return []domain.Signal{}
+	}
+	return in
+}
+
+// nonNilSetups is the same guarantee for the developing setups.
+func nonNilSetups(in []domain.Setup) []domain.Setup {
+	if in == nil {
+		return []domain.Setup{}
+	}
+	return in
 }
 
 func floatPtr(v float64) *float64 { return &v }

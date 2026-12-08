@@ -277,7 +277,10 @@ export function LivePage() {
   const openSignals = useMemo(() => {
     const map = new Map<string, Signal>()
     allSnapshots.forEach((item) => {
-      item.recentSignals.forEach((signal) => {
+      // A stream with no signal in the window publishes an empty list, but the
+      // snapshot is also merged from cached and websocket payloads, so the
+      // array is treated as optional here.
+      ;(item.recentSignals ?? []).forEach((signal) => {
         if (OPEN_STATUSES.has(signal.status)) {
           map.set(signal.id, signal)
         }
@@ -579,7 +582,7 @@ export function LivePage() {
                   }
                 />
                 <SignalTable
-                  signals={snapshot.recentSignals.slice(0, 8)}
+                  signals={(snapshot.recentSignals ?? []).slice(0, 8)}
                   onSelect={handleSelectSignal}
                   emptyTitle="No recent setups"
                   emptyDescription="This stream has not produced an extreme in the last 24 hours."

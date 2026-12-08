@@ -4,6 +4,29 @@ All notable changes to Signal are documented here. Versions follow a simple
 `MAJOR.MINOR.PATCH` scheme; this project is pre-1.0 semantically but uses the
 version as a deployment/contract marker.
 
+## 1.5.3 — Snapshot lists are never null
+
+- **`TypeError: Cannot read properties of null (reading 'forEach')`** in the live
+  page. A stream with no signal in the 24-hour window published
+  `"recentSignals": null` (a nil Go slice marshals to null), and the panel
+  iterates that array to build the open-signal list. The snapshot builder now
+  publishes `[]` for both `recentSignals` and `developingSetups`, and the panel
+  treats both as optional so an older payload cannot break it either.
+- Checked against the running stack: 18 snapshots, none with a null array.
+
+## 1.5.2 — Setup persistence arity fix
+
+- **`INSERT has more expressions than target columns`.** Removing the
+  `COALESCE(...)` expressions from the insert column list (1.5.1) left one column
+  fewer but kept 25 placeholders, so the write failed a second time with a
+  different arity error. The statement is now one constant (`upsertSetupSQL`) and
+  `TestUpsertSetupColumnArity` counts columns against placeholders and checks
+  their numbering, so a mismatch fails in the test suite rather than in the
+  database log.
+- Setups were evaluated twice per event: `Process` opens them for every eligible
+  direction, and `processIdle`/`processExtreme`/`processWaitingEntry` called the
+  same helper again. The duplicate calls are gone.
+
 ## 1.5.1 — Setup persistence fix
 
 - **Every setup write failed.** `setupColumns` was shared by the `SELECT` and the
