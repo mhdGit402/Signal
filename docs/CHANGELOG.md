@@ -4,6 +4,18 @@ All notable changes to Signal are documented here. Versions follow a simple
 `MAJOR.MINOR.PATCH` scheme; this project is pre-1.0 semantically but uses the
 version as a deployment/contract marker.
 
+## 1.5.1 — Setup persistence fix
+
+- **Every setup write failed.** `setupColumns` was shared by the `SELECT` and the
+  `INSERT`; it carries `COALESCE(...)` expressions, which are valid in a select
+  list but not as insert column names, so PostgreSQL rejected each write with
+  `syntax error at or near "("`. The failure was logged as a warning, the setup
+  table stayed empty, and the developing-setups panel had nothing to show.
+  Split into `setupSelectColumns` and `setupInsertColumns`.
+- `005_setups.sql` — a semicolon inside a comment made the migration runner treat
+  the prose after it as a statement, so the migration could not apply at all.
+  Reworded the comment.
+
 ## 1.5.0 — Extreme exits, parallel setups, real-time backtests
 
 See `docs/RELEASE_1.5.0.md` for the full report (root causes, files, tests,

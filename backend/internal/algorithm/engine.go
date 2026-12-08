@@ -229,8 +229,8 @@ func (e *Engine) processIdle(in Input) {
 	if !e.entryEligible(in) {
 		return
 	}
-	// With no trade open every qualifying direction may form a setup.
-	e.maybeCreateSetups(in, e.boundaryMode())
+	// Setup creation is central: Process opens setups for every eligible
+	// direction after the trade step, so it is never done here as well.
 	sig := e.detectSetup(in)
 	if sig == nil {
 		return
@@ -326,7 +326,6 @@ func (e *Engine) detectSetup(in Input) *domain.Signal {
 }
 
 func (e *Engine) processExtreme(in Input) {
-	e.maybeCreateSetups(in, e.boundaryMode())
 	sig := e.current
 	if sig == nil {
 		e.state = domain.StateIdle
@@ -360,7 +359,6 @@ func (e *Engine) processExtreme(in Input) {
 }
 
 func (e *Engine) processWaitingEntry(in Input) {
-	e.maybeCreateSetups(in, e.boundaryMode())
 	sig := e.current
 	if sig == nil {
 		e.state = domain.StateIdle

@@ -52,16 +52,12 @@ func scanSetup(row interface{ Scan(...any) error }) (domain.Setup, error) {
 	return st, nil
 }
 
-// UpsertSetup persists the full state of a developing setup. Every latched
-// condition is written as it is: a condition that is already set is never
-// cleared, so a restart can only continue a setup, never restart it.
-func (s *Store) UpsertSetup(ctx context.Context, st *domain.Setup) error {
-	if st == nil || st.ID == uuid.Nil {
-		return nil
-	}
-	_, err := s.pool.Exec(ctx, `INSERT INTO setups (`+setupInsertColumns+`)
+// upsertSetupSQL is kept as one constant so its column list and placeholder
+// list can be counted against each other in a test: both earlier failures were
+// arity mistakes in this statement.
+const upsertSetupSQL = `INSERT INTO setups (`+setupInsertColumns+`)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,
-			$20,$21,$22,$23,$24,$25)
+			$20,$21,$22,$23,$24)
 		ON CONFLICT (id) DO UPDATE SET
 			state=EXCLUDED.state,
 			entry_sensitivity=EXCLUDED.entry_sensitivity,
@@ -80,14 +76,16 @@ func (s *Store) UpsertSetup(ctx context.Context, st *domain.Setup) error {
 			signal_id=COALESCE(setups.signal_id, EXCLUDED.signal_id),
 			invalidation_reason=COALESCE(NULLIF(EXCLUDED.invalidation_reason,''), setups.invalidation_reason),
 			source_event_time=COALESCE(setups.source_event_time, EXCLUDED.source_event_time),
-			session_id=COALESCE(setups.session_id, EXCLUDED.session_id)`,
-		st.ID, st.Exchange, st.Symbol, st.Timeframe, string(st.Direction), string(st.State),
-		nullIfEmpty(st.EntrySensitivity), nullIfEmpty(st.ExitSensitivity),
-		st.CreatedAt, st.UpdatedAt,
-		st.ExtremeTime, nullIfEmpty(string(st.ExtremeZone)), st.ExtremeValue,
-		st.ReversalTime, nullIfEmpty(st.ReversalColor), st.ReversalValue,
-		st.EMATime, st.EMAPrice, st.EMAValue,
-		nullIfEmpty(st.CalculationMode), st.SignalID, nullIfEmpty(st.InvalidationReason),
+			session_id=COALESCE(setups.session_id, EXCLUDED.session_id)`
+
+// UpsertSetup persists the full state of a developing setup. Every latched
+// condition is written as it is: a condition that is already set is never
+// cleared, so a restart can only continue a setup, never restart it.
+func (s *Store) UpsertSetup(ctx context.Context, st *domain.Setup) error {
+	if st == nil || st.ID == uuid.Nil {
+		return nil
+	}
+	_, err := s.pool.Exec(ctx, upsertSetupSQL,
 		st.SourceEventTime, nullIfEmpty(st.SessionID))
 	return err
 }
