@@ -17,7 +17,7 @@ import (
 	"github.com/signal-platform/backend/internal/ws"
 )
 
-const Version = "1.4.0"
+const Version = "1.5.0"
 
 //go:embed openapi.yaml
 var openapiSpec []byte

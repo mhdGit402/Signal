@@ -207,8 +207,8 @@ func TestExtremeExitSensitivityClosesOnFirstOppositeExtremeTouch(t *testing.T) {
 	if sig.ExitTime == nil || !sig.ExitTime.Equal(c2.OpenTime) || sig.ExitPrice == nil || *sig.ExitPrice != 98 {
 		t.Fatalf("exit=%v @ %v want 98 @ %v", sig.ExitPrice, sig.ExitTime, c2.OpenTime)
 	}
-	if sig.ExitReason != "EXIT_EXTREME" {
-		t.Fatalf("exit reason=%q want EXIT_EXTREME", sig.ExitReason)
+	if sig.ExitReason != domain.ExitReasonOppositeExtremeTouched {
+		t.Fatalf("exit reason=%q want %q", sig.ExitReason, domain.ExitReasonOppositeExtremeTouched)
 	}
 	if sig.ExitSensitivity != domain.ExitSensitivityExtreme {
 		t.Fatalf("signal exit sensitivity=%q", sig.ExitSensitivity)

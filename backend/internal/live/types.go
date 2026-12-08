@@ -23,6 +23,16 @@ type IndicatorSnapshot struct {
 	PriceEMAReady bool    `json:"priceEmaReady"`
 	PricePosition string  `json:"pricePosition"`
 	VolumeAboveMA bool    `json:"volumeAboveMa"`
+
+	// CT Volume's own two terms. They are deliberately separate from the
+	// price/EMA comparison: "A" is the CT volume candle direction and "B" is the
+	// price-versus-EMA state, and neither may be derived from the other.
+	CTVolumeA        float64 `json:"ctVolumeA"`
+	CTVolumeB        float64 `json:"ctVolumeB"`
+	CTVolumeRelation string  `json:"ctVolumeRelation"`
+	CTSourceOpen     float64 `json:"ctSourceOpen"`
+	CTSourceClose    float64 `json:"ctSourceClose"`
+	CTSourceVolume   float64 `json:"ctSourceVolume"`
 }
 
 // ForwardOnlyInfo tells the UI which session owns a stream and from which
@@ -86,10 +96,13 @@ type Snapshot struct {
 	Current          *domain.Signal     `json:"current,omitempty"`
 	Active           *domain.Signal     `json:"active,omitempty"`
 	RecentSignals    []domain.Signal    `json:"recentSignals"`
-	ExitPending      *ExitPending       `json:"exitPending,omitempty"`
-	ForwardOnly      *ForwardOnlyInfo   `json:"forwardOnly,omitempty"`
-	Error            string             `json:"error,omitempty"`
-	UpdatedAt        time.Time          `json:"updatedAt"`
+	// DevelopingSetups are detections in progress, shown separately from the
+	// active trade: an open trade never blocks a new opposite setup.
+	DevelopingSetups []domain.Setup   `json:"developingSetups"`
+	ExitPending      *ExitPending     `json:"exitPending,omitempty"`
+	ForwardOnly      *ForwardOnlyInfo `json:"forwardOnly,omitempty"`
+	Error            string           `json:"error,omitempty"`
+	UpdatedAt        time.Time        `json:"updatedAt"`
 }
 
 // PriceComparison is the authoritative price-versus-EMA comparison. Both the
@@ -107,6 +120,27 @@ type PriceComparison struct {
 	Mode      string    `json:"mode"`
 	PriceTime time.Time `json:"priceTime"`
 	Version   string    `json:"version"`
+
+	// Calculation provenance, so a UI/user can tell a stale price from a
+	// different data source.
+	//
+	// PriceSource is "market" when the latest trade drove the comparison and
+	// "candle" when no live price was known and the last closed candle's close
+	// was used instead.
+	PriceSource string `json:"priceSource"`
+	// CandleOpenTime identifies the market-data event the EMA was updated on:
+	// the forming candle in real-time mode, the last closed candle otherwise.
+	CandleOpenTime time.Time `json:"candleOpenTime"`
+	// CTVolumeA/B mirror the CT Volume terms from the same snapshot, so the two
+	// comparisons can be read side by side without mixing sources.
+	CTVolumeA        float64 `json:"ctVolumeA"`
+	CTVolumeB        float64 `json:"ctVolumeB"`
+	CTVolumeRelation string  `json:"ctVolumeRelation"`
+	CTColor          string  `json:"ctColor"`
+	// CalculatedAt is when this comparison was computed.
+	CalculatedAt time.Time `json:"calculatedAt"`
+	// Exchange names the market the price came from.
+	Exchange string `json:"exchange"`
 }
 
 // ProvisionalState describes the currently forming candle and the calculation

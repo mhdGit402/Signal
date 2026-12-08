@@ -4,6 +4,26 @@ All notable changes to Signal are documented here. Versions follow a simple
 `MAJOR.MINOR.PATCH` scheme; this project is pre-1.0 semantically but uses the
 version as a deployment/contract marker.
 
+## 1.5.0 — Extreme exits, parallel setups, real-time backtests
+
+See `docs/RELEASE_1.5.0.md` for the full report (root causes, files, tests,
+limitations). Summary:
+
+- **Extreme exit completes the trade on the touch.** The intrabar check is gated
+  on the sensitivity captured on the trade, not on the live setting; an extreme
+  reading on either side triggers it; recovery no longer overwrites the
+  previous-candle context. Exit reason `OPPOSITE_EXTREME_TOUCHED`, plus full exit
+  diagnostics (`004_exit_diagnostics.sql`).
+- **An active trade no longer blocks new setups.** Trade lifecycle and setup
+  lifecycle are separate; setups are persisted in `setups`
+  (`005_setups.sql`) with every latched condition, confirm on the candle that
+  completes them, produce at most one signal each (`signals.setup_id`), and are
+  restored on restart. Developing setups are published as `developingSetups`.
+- **Real-time backtests are simulated, not approximated.** Each candle is replayed
+  as an intrabar path with provisional recalculation per step, using the same
+  preview path as live; the summary reports `fidelity: simulated`.
+- **Warm-up sizing is central** (`strategy.WarmupBars`, default 1000).
+
 ## 1.4.0 — Global calculation mode and indicator corrections
 
 A single application-wide setting now chooses how indicators are calculated.

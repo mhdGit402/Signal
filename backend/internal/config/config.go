@@ -8,6 +8,17 @@ import (
 	"time"
 )
 
+// Warm-up sizing. These are the single, central definition of how much history
+// the indicators need; every module reads them from here instead of carrying its
+// own copy.
+const (
+	// DefaultWarmupCandles is the history fetched per stream at startup.
+	DefaultWarmupCandles = 1000
+	// minWarmupCandles is the smallest accepted configuration: below it the
+	// HARSI open recursion and the Wilder RSI seed have not converged.
+	minWarmupCandles = 200
+)
+
 type Config struct {
 	Port               string
 	DatabaseURL        string
@@ -28,6 +39,13 @@ type Config struct {
 	// WarmupCandles is how many confirmed candles are fetched per stream at
 	// startup purely to initialize rolling indicator state (RSI, HARSI, CT
 	// volume, price EMA). Warm-up candles never reach signal generation.
+	//
+	// HARSI is the slowest indicator to converge: its open recursion
+	// (prevOpen*smoothing + prevClose)/(smoothing+1) halves its own error on
+	// every bar, so a 5-period smoothing needs ~10*log10(smoothing) bars before
+	// the open is stable to display precision, and the Wilder RSI underneath
+	// needs the same again. 1000 bars puts both far past that point for the
+	// default settings.
 	WarmupCandles int
 	// SignalBoundarySkew is the clock-skew allowance subtracted from the engine
 	// readiness moment when deriving the signal-generation boundary. A candle
@@ -56,7 +74,7 @@ func Load() Config {
 		OKXWSURL:           strings.TrimRight(env("OKX_WS_URL", "wss://ws.okx.com:8443/ws/v5/public"), "/"),
 		MarketStaleAfter:   envDuration("MARKET_STALE_AFTER", 30*time.Second),
 		RefreshTimeout:     envDuration("REFRESH_TIMEOUT", 20*time.Second),
-		WarmupCandles:      envInt("WARMUP_CANDLES", 600),
+		WarmupCandles:      envInt("WARMUP_CANDLES", DefaultWarmupCandles),
 		SignalBoundarySkew: envDuration("SIGNAL_BOUNDARY_SKEW", 2*time.Second),
 		InitialSyncTimeout: envDuration("INITIAL_SYNC_TIMEOUT", 45*time.Second),
 	}
@@ -72,8 +90,8 @@ func (c Config) Validate() error {
 	if c.MaxBacktestCandles < 1000 {
 		return fmt.Errorf("MAX_BACKTEST_CANDLES must be at least 1000")
 	}
-	if c.WarmupCandles < 50 {
-		return fmt.Errorf("WARMUP_CANDLES must be at least 50")
+	if c.WarmupCandles < minWarmupCandles {
+		return fmt.Errorf("WARMUP_CANDLES must be at least %d", minWarmupCandles)
 	}
 	if c.SignalBoundarySkew < 0 {
 		return fmt.Errorf("SIGNAL_BOUNDARY_SKEW must not be negative")

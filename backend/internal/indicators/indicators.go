@@ -182,6 +182,9 @@ type HARSI struct {
 	hasPrevClose bool
 	prevOpen     float64
 	prevClose    float64
+	prevHigh     float64
+	prevLow      float64
+	hasPrevBar   bool
 
 	last HARSIOutput
 }
@@ -248,6 +251,9 @@ func (h *HARSI) Update(high, low, close float64) HARSIOutput {
 	h.hasPrevClose = true
 	h.prevOpen = haOpen
 	h.prevClose = haClose
+	h.prevHigh = haHigh
+	h.prevLow = haLow
+	h.hasPrevBar = true
 	h.bars++
 
 	h.last = HARSIOutput{
@@ -294,6 +300,31 @@ type CTVolumeOutput struct {
 	PriceEMAReady bool    `json:"priceEmaReady"`
 	PricePosition string  `json:"pricePosition"` // ABOVE | BELOW | EQUAL
 	VolumeAboveMA bool    `json:"volumeAboveMa"`
+
+	// The exact source values this output was computed from, so a caller can
+	// render the CT Volume comparison (A = close, B = open) from the same candle
+	// that produced the indicator instead of from a different snapshot.
+	SourceOpen   float64 `json:"sourceOpen"`
+	SourceHigh   float64 `json:"sourceHigh"`
+	SourceLow    float64 `json:"sourceLow"`
+	SourceClose  float64 `json:"sourceClose"`
+	SourceVolume float64 `json:"sourceVolume"`
+}
+
+// PricePosition classifies a price against an EMA at full internal precision.
+// It is the single definition used by the indicator, the live snapshot and the
+// strategy, so the UI and the engine can never disagree.
+//
+// Above: price > EMA, Below: price < EMA, Equal: price == EMA.
+func PricePosition(price, ema float64) string {
+	switch {
+	case price > ema:
+		return "ABOVE"
+	case price < ema:
+		return "BELOW"
+	default:
+		return "EQUAL"
+	}
 }
 
 func NewCTVolume(maLength int, maType string) *CTVolume {
@@ -327,12 +358,7 @@ func (c *CTVolume) Update(open, high, low, close, volume float64) CTVolumeOutput
 
 	position := "EQUAL"
 	if priceReady {
-		switch {
-		case close > priceEMA:
-			position = "ABOVE"
-		case close < priceEMA:
-			position = "BELOW"
-		}
+		position = PricePosition(close, priceEMA)
 	}
 
 	c.last = CTVolumeOutput{
@@ -344,6 +370,11 @@ func (c *CTVolume) Update(open, high, low, close, volume float64) CTVolumeOutput
 		PriceEMAReady: priceReady,
 		PricePosition: position,
 		VolumeAboveMA: ready && volume >= ma,
+		SourceOpen:    open,
+		SourceHigh:    high,
+		SourceLow:     low,
+		SourceClose:   close,
+		SourceVolume:  volume,
 	}
 	return c.last
 }

@@ -31,6 +31,15 @@ const (
 	// after its signal-generation boundary. GenerationModeLegacy marks rows that
 	// predate the forward-only policy; they are preserved but never presented as
 	// forward-only history.
+	// Exit trigger sources, recorded on the signal so a detection failure can be
+	// told apart from a persistence or UI failure.
+	ExitTriggerIntrabar    = "intrabar"
+	ExitTriggerCandleClose = "candle_close"
+
+	// ExitReasonOppositeExtremeTouched is the reason recorded when an extreme
+	// exit sensitivity trade is closed by the opposite-extreme rule.
+	ExitReasonOppositeExtremeTouched = "OPPOSITE_EXTREME_TOUCHED"
+
 	GenerationModeForward = "forward"
 	GenerationModeLegacy  = "legacy"
 
@@ -444,6 +453,78 @@ const (
 	StateInvalidated              SignalState = "INVALIDATED"
 )
 
+// SetupState is the state of a developing setup. A setup is tracked
+// independently of any active trade: an open trade never blocks a new
+// opposite-direction setup from forming, qualifying and confirming.
+//
+// The sequence is the strategy's entry sequence, made explicit:
+//
+//	WAITING_FOR_EXTREME -> EXTREME_REACHED -> WAITING_FOR_COLOR_REVERSAL
+//	-> COLOR_REVERSAL_CONFIRMED -> WAITING_FOR_EMA_CONFIRMATION -> ENTRY_CONFIRMED
+//
+// with INVALIDATED and EXPIRED as terminal states that never confirm.
+//
+// Conditions are latched: once the extreme is legitimately reached it stays
+// reached even if the oscillator later leaves the zone, and once a colour
+// reversal is confirmed it stays confirmed while EMA confirmation is awaited.
+// Every condition is evaluated against one market-data snapshot, and all of
+// them are evaluated in the same pass, so two conditions that become true on
+// the same candle still confirm the setup on that candle.
+type SetupState string
+
+const (
+	SetupWaitingForExtreme       SetupState = "WAITING_FOR_EXTREME"
+	SetupExtremeReached          SetupState = "EXTREME_REACHED"
+	SetupWaitingForColorReversal SetupState = "WAITING_FOR_COLOR_REVERSAL"
+	SetupColorReversalConfirmed  SetupState = "COLOR_REVERSAL_CONFIRMED"
+	SetupWaitingForEMA           SetupState = "WAITING_FOR_EMA_CONFIRMATION"
+	SetupEntryConfirmed          SetupState = "ENTRY_CONFIRMED"
+	SetupInvalidated             SetupState = "INVALIDATED"
+	SetupExpired                 SetupState = "EXPIRED"
+)
+
+// Terminal reports whether the setup can no longer progress.
+func (s SetupState) Terminal() bool {
+	return s == SetupInvalidated || s == SetupExpired || s == SetupEntryConfirmed
+}
+
+// Setup is a potential new signal developing independently of the active
+// trade. It is persisted so a restart restores it instead of regenerating it.
+type Setup struct {
+	ID               uuid.UUID  `json:"id"`
+	Exchange         string     `json:"exchange"`
+	Symbol           string     `json:"symbol"`
+	Timeframe        string     `json:"timeframe"`
+	Direction        Direction  `json:"direction"`
+	State            SetupState `json:"state"`
+	EntrySensitivity string     `json:"entrySensitivity"`
+	ExitSensitivity  string     `json:"exitSensitivity"`
+
+	// Creation and condition timestamps, each with the values observed.
+	CreatedAt     time.Time  `json:"createdAt"`
+	ExtremeTime   *time.Time `json:"extremeTime,omitempty"`
+	ExtremeZone   Zone       `json:"extremeZone,omitempty"`
+	ExtremeValue  *float64   `json:"extremeValue,omitempty"`
+	ReversalTime  *time.Time `json:"reversalTime,omitempty"`
+	ReversalColor string     `json:"reversalColor,omitempty"`
+	ReversalValue *float64   `json:"reversalValue,omitempty"`
+	EMATime       *time.Time `json:"emaTime,omitempty"`
+	EMAPrice      *float64   `json:"emaPrice,omitempty"`
+	EMAValue      *float64   `json:"emaValue,omitempty"`
+
+	// CalculationMode records the mode the setup was evaluated under.
+	CalculationMode string `json:"calculationMode,omitempty"`
+	// SignalID links the confirmed signal back to the setup that produced it.
+	SignalID *uuid.UUID `json:"signalId,omitempty"`
+	// InvalidationReason explains an INVALIDATED or EXPIRED setup.
+	InvalidationReason string `json:"invalidationReason,omitempty"`
+	// SourceEventTime is the market event that first created the setup.
+	SourceEventTime *time.Time `json:"sourceEventTime,omitempty"`
+	SessionID       string     `json:"sessionId,omitempty"`
+
+	UpdatedAt time.Time `json:"updatedAt"`
+}
+
 type Signal struct {
 	ID               uuid.UUID    `json:"id"`
 	Exchange         string       `json:"exchange"`
@@ -474,6 +555,28 @@ type Signal struct {
 	ExitPrice        *float64   `json:"exitPrice,omitempty"`
 	ExitCandle       *Candle    `json:"exitCandle,omitempty"`
 	ExitReason       string     `json:"exitReason,omitempty"`
+
+	// Exit diagnostics. They record why and how an exit fired so a detection
+	// failure can be told apart from a persistence or UI failure.
+	//
+	// ExitDetectedZone is the oscillator zone that armed the exit extreme.
+	// ExitThreshold is the oscillator boundary the detection compared against
+	// (always the outer extreme, independent of entry sensitivity).
+	ExitDetectedZone string   `json:"exitDetectedZone,omitempty"`
+	ExitThreshold    *float64 `json:"exitThreshold,omitempty"`
+	// ExitObservedOscillator / ExitObservedPrice are the values the rule saw.
+	ExitObservedOscillator *float64 `json:"exitObservedOscillator,omitempty"`
+	ExitObservedPrice      *float64 `json:"exitObservedPrice,omitempty"`
+	// ExitTrigger is "intrabar" for a live price event and "candle_close" for a
+	// confirmed candle.
+	ExitTrigger string `json:"exitTrigger,omitempty"`
+	// ExitCalculationMode records the mode the exit was evaluated under.
+	ExitCalculationMode string `json:"exitCalculationMode,omitempty"`
+	// ExitEventTime is the market-data event time of the triggering event.
+	ExitEventTime *time.Time `json:"exitEventTime,omitempty"`
+	// ExitEffectiveSensitivity is the sensitivity the exit actually used. It is
+	// captured when the trade is created and is never retroactively changed.
+	ExitEffectiveSensitivity string `json:"exitEffectiveSensitivity,omitempty"`
 
 	InvalidationReason string   `json:"invalidationReason,omitempty"`
 	LastPrice          *float64 `json:"lastPrice,omitempty"`
@@ -508,6 +611,13 @@ type Signal struct {
 	// SourceEventTime is the market event (candle or live price) that triggered
 	// the signal. It is never earlier than the session boundary for forward rows.
 	SourceEventTime *time.Time `json:"sourceEventTime,omitempty"`
+
+	// SetupID links the signal to the developing setup that produced it.
+	SetupID *uuid.UUID `json:"setupId,omitempty"`
+	// OpenedWhileActive records that this trade was opened while another trade
+	// was still active. Setups are evaluated in parallel with open trades, so
+	// this is a normal occurrence, recorded for auditability.
+	OpenedWhileActive bool `json:"openedWhileActive,omitempty"`
 
 	CreatedAt time.Time `json:"createdAt"`
 	UpdatedAt time.Time `json:"updatedAt"`
@@ -687,6 +797,19 @@ type BacktestSummary struct {
 	CalculationMode string `json:"calculationMode"`
 	Fidelity        string `json:"fidelity"`
 	FidelityNote    string `json:"fidelityNote,omitempty"`
+
+	// Parity diagnostics: the live path and the backtester must produce the same
+	// indicator values from the same candles. These record what the backtester
+	// actually calculated so the two can be compared numerically.
+	WarmupBarsUsed    int     `json:"warmupBarsUsed"`
+	FirstHARSIOpen    float64 `json:"firstHarsiOpen"`
+	FirstHARSIClose   float64 `json:"firstHarsiClose"`
+	LastHARSIOpen     float64 `json:"lastHarsiOpen"`
+	LastHARSIClose    float64 `json:"lastHarsiClose"`
+	LastHARSIColor    string  `json:"lastHarsiColor"`
+	LastPriceEMA      float64 `json:"lastPriceEma"`
+	LastPricePosition string  `json:"lastPricePosition"`
+	LastClosePrice    float64 `json:"lastClosePrice"`
 }
 
 // Backtest fidelity values.
@@ -697,6 +820,11 @@ const (
 	// BacktestFidelityApproximate means the mode needed data the backtester
 	// does not have (intrabar ticks) and was evaluated on closed candles.
 	BacktestFidelityApproximate = "approximate"
+	// BacktestFidelitySimulated means the mode was reproduced by replaying each
+	// candle as an intrabar price path and recalculating the provisional
+	// indicators at every step. It matches the live rule sequence, and differs
+	// from a live session only where the true tick order inside a candle matters.
+	BacktestFidelitySimulated = "simulated"
 )
 
 type Backtest struct {

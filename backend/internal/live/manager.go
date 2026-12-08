@@ -699,6 +699,7 @@ func (m *Manager) doRunStream(ctx context.Context, task streamTask, ss *streamRu
 	}
 
 	m.persistSignalsLocked(ctx, task, ss, now)
+	m.persistSetupsLocked(ctx, ss)
 	m.evaluateLocked(ctx, task, ss, force)
 	m.saveStateLocked(ctx, task, ss, now)
 	ss.engine.Prune(now.Add(-24 * time.Hour))
@@ -757,6 +758,16 @@ func (m *Manager) evaluateLocked(ctx context.Context, task streamTask, ss *strea
 	current := ss.engine.Current()
 	critical := false
 
+	// Engine state that must be published immediately: a trade that just closed
+	// (through an intrabar extreme exit or a confirmed-candle exit) and a trade
+	// that just opened. Without this the snapshot could lag up to the publish
+	// interval and the UI would keep showing a completed trade as ACTIVE.
+	prevState := ss.engine.State()
+	prevActiveID := uuid.Nil
+	if current != nil {
+		prevActiveID = current.ID
+	}
+
 	// Real-time calculation mode: recalculate every indicator from the forming
 	// candle and the latest price, on top of the confirmed baseline. The result
 	// is published (and evaluated) below; the confirmed indicators and the
@@ -767,7 +778,7 @@ func (m *Manager) evaluateLocked(ctx context.Context, task streamTask, ss *strea
 	// from the current open candle plus the latest market price. Confirmed
 	// indicator state is never mutated by this preview.
 	if current != nil && current.Status == domain.StatusActive && current.ExitTime == nil &&
-		ss.exitSensitivity == domain.ExitSensitivityExtreme && current.EntryPrice != nil && price > 0 {
+		ss.engine.EffectiveExitSensitivity(current) == domain.ExitSensitivityExtreme && current.EntryPrice != nil && price > 0 {
 		if open := currentOpenCandle(ss, task.timeframe, now); open != nil {
 			cc := *open
 			cc.Close = price
@@ -787,12 +798,32 @@ func (m *Manager) evaluateLocked(ctx context.Context, task streamTask, ss *strea
 				if hasMarket && !marketRow.MarketTime.IsZero() && !marketRow.MarketTime.Before(ss.boundary.SignalStart) {
 					at = marketRow.MarketTime
 				}
+				// The rule that just fired is the intrabar one; record it as such
+				// whatever the global calculation mode is.
+				ss.engine.SetCalculationMode(domain.DataModeRealTime)
 				if ss.engine.ExitAtPrice(in, price, at, "EXIT_EXTREME") {
 					critical = true
 					m.persistSignalsLocked(ctx, task, ss, now)
+					m.persistSetupsLocked(ctx, ss)
 				}
 			}
 		}
+	}
+
+	nowCurrent := ss.engine.Current()
+	nowActiveID := uuid.Nil
+	if nowCurrent != nil {
+		nowActiveID = nowCurrent.ID
+	}
+	if ss.engine.State() != prevState || nowActiveID != prevActiveID {
+		critical = true
+		if ss.engine.State() != prevState && m.log != nil {
+			m.log.Info("engine state changed", "exchange", task.exchange, "symbol", task.symbol,
+				"timeframe", task.timeframe, "from", prevState, "to", ss.engine.State())
+		}
+	}
+	if nowCurrent != nil && nowCurrent.ExitTime != nil && prevState != domain.StateIdle {
+		critical = true
 	}
 
 	current = ss.engine.Current()
@@ -809,7 +840,10 @@ func (m *Manager) evaluateLocked(ctx context.Context, task streamTask, ss *strea
 		current.LastPrice = floatPtr(price)
 		current.UnrealizedPnL = gross
 		current.PnLPct = floatPtr(pct)
-		if current.ID != uuid.Nil && now.Sub(ss.lastEvalSave) >= time.Second {
+		// Evaluation bookkeeping only applies to a trade that is already
+		// persisted. A trade restored in memory (or created by a unit test) has no
+		// row yet, so writing it would be a no-op at best.
+		if current.ID != uuid.Nil && m.store != nil && now.Sub(ss.lastEvalSave) >= time.Second {
 			if err := m.store.UpdateSignalEvaluation(ctx, current.ID, price, gross, pct); err != nil {
 				m.log.Warn("update live signal evaluation failed", "error", err)
 			}
@@ -879,7 +913,17 @@ func (m *Manager) evaluateLocked(ctx context.Context, task streamTask, ss *strea
 	}
 
 	ind := buildIndicatorSnapshot(published, cfg)
-	comparison := buildPriceComparison(task, price, ind, calcMode, marketRow.MarketTime, now)
+	priceSource := "market"
+	if !hasMarket || marketRow.Price <= 0 {
+		priceSource = "candle"
+	}
+	var sourceOpen time.Time
+	if ss.provCalculated && provisional {
+		sourceOpen = ss.provOpenTime
+	} else if ss.lastCandle != nil {
+		sourceOpen = ss.lastCandle.OpenTime
+	}
+	comparison := buildPriceComparison(task, price, priceSource, sourceOpen, ind, calcMode, marketRow.MarketTime, now)
 	var provState *ProvisionalState
 	if provisional && ss.provCalculated {
 		c := domain.Candle{}
@@ -922,6 +966,7 @@ func (m *Manager) evaluateLocked(ctx context.Context, task streamTask, ss *strea
 		ProvisionalState: provState,
 		State:            ss.engine.State(),
 		RecentSignals:    recent,
+		DevelopingSetups: developingSetups(ss.engine.Setups()),
 		ExitPending:      exitPending,
 		ForwardOnly:      m.forwardOnlyInfo(ss),
 		UpdatedAt:        now,
@@ -1102,6 +1147,32 @@ func (m *Manager) persistSignalsLocked(ctx context.Context, task streamTask, ss 
 		if clone != nil {
 			clone.Events = nil
 			m.hub.Publish(ws.NewEnvelope("signal", task.exchange, task.symbol, task.timeframe, clone))
+		}
+	}
+}
+
+// persistSetupsLocked writes the developing setups of a stream so a restart can
+// continue them. Only non-terminal setups are written; terminal ones are kept by
+// the signal they produced and by the audit row itself.
+// developingSetups dereferences the engine's setup pointers for the snapshot.
+func developingSetups(list []*domain.Setup) []domain.Setup {
+	out := make([]domain.Setup, 0, len(list))
+	for _, st := range list {
+		if st == nil {
+			continue
+		}
+		out = append(out, *st)
+	}
+	return out
+}
+
+func (m *Manager) persistSetupsLocked(ctx context.Context, ss *streamRuntime) {
+	if m.store == nil {
+		return
+	}
+	for _, st := range ss.engine.Setups() {
+		if err := m.store.UpsertSetup(ctx, st); err != nil {
+			m.log.Warn("persist setup failed", "error", err, "setup", st.ID, "state", st.State)
 		}
 	}
 }
@@ -1371,7 +1442,8 @@ func floatPtr(v float64) *float64 { return &v }
 // comparison. The values come from the same snapshot the strategy consumes, so
 // the panel can never show a different comparison from the one that gated an
 // entry.
-func buildPriceComparison(task streamTask, price float64, ind IndicatorSnapshot, mode string, priceTime, now time.Time) *PriceComparison {
+func buildPriceComparison(task streamTask, price float64, priceSource string, candleOpenTime time.Time,
+	ind IndicatorSnapshot, mode string, priceTime, now time.Time) *PriceComparison {
 	if ind.PriceEMA <= 0 && !ind.PriceEMAReady {
 		return nil
 	}
@@ -1380,13 +1452,18 @@ func buildPriceComparison(task streamTask, price float64, ind IndicatorSnapshot,
 	if ind.PriceEMA > 0 {
 		deltaPct = delta / ind.PriceEMA * 100
 	}
+	// The result is derived here from the price and the EMA itself, at full
+	// precision. It is never copied from the CT Volume candle colour or from a
+	// rounded display value, so the two comparisons cannot contaminate each
+	// other.
+	result := indicators.PricePosition(price, ind.PriceEMA)
 	version := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%s|%.10f|%.10f|%s",
 		task.exchange, task.symbol, task.timeframe, price, ind.PriceEMA, mode)))
 	return &PriceComparison{
 		Price:     price,
 		EMA:       ind.PriceEMA,
 		EMAReady:  ind.PriceEMAReady,
-		Result:    ind.PricePosition,
+		Result:    result,
 		Delta:     delta,
 		DeltaPct:  deltaPct,
 		Symbol:    task.symbol,
@@ -1394,6 +1471,15 @@ func buildPriceComparison(task streamTask, price float64, ind IndicatorSnapshot,
 		Mode:      mode,
 		PriceTime: priceTime,
 		Version:   hex.EncodeToString(version[:6]),
+
+		PriceSource:      priceSource,
+		CandleOpenTime:   candleOpenTime,
+		CTVolumeA:        ind.CTVolumeA,
+		CTVolumeB:        ind.CTVolumeB,
+		CTVolumeRelation: ind.CTVolumeRelation,
+		CTColor:          ind.CTColor,
+		CalculatedAt:     now,
+		Exchange:         task.exchange,
 	}
 }
 
@@ -1417,6 +1503,28 @@ func buildIndicatorSnapshot(s strategy.Snapshot, cfg domain.LiveConfig) Indicato
 		PriceEMAReady: ct.PriceEMAReady,
 		PricePosition: ct.PricePosition,
 		VolumeAboveMA: ct.VolumeAboveMA,
+
+		CTVolumeA:        ct.SourceClose,
+		CTVolumeB:        ct.SourceOpen,
+		CTVolumeRelation: ctVolumeRelation(ct.SourceClose, ct.SourceOpen),
+		CTSourceOpen:     ct.SourceOpen,
+		CTSourceClose:    ct.SourceClose,
+		CTSourceVolume:   ct.Volume,
+	}
+}
+
+// ctVolumeRelation renders CT Volume's A-versus-B comparison. A is the CT
+// candle's close and B its open, taken from the same source candle that fed the
+// CT Volume indicator. It is a separate comparison from price-versus-EMA(30) and
+// neither one is derived from the other.
+func ctVolumeRelation(a, b float64) string {
+	switch {
+	case a > b:
+		return "A_GT_B"
+	case a < b:
+		return "A_LT_B"
+	default:
+		return "A_EQ_B"
 	}
 }
 

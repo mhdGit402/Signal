@@ -151,11 +151,9 @@ func (e *Engine) run(ctx context.Context, id uuid.UUID, log *slog.Logger) error 
 		return err
 	}
 
-	warmupBars := 300
-	need := algoCfg.RSILength + algoCfg.OpenSmoothing + algoCfg.CTMALength + 100
-	if need > warmupBars {
-		warmupBars = need
-	}
+	// Warm-up history comes from the same central definition the live path uses,
+	// so a backtest and the live session initialize the indicators identically.
+	warmupBars := strategy.WarmupBars(algoCfg)
 	fetchStart := bt.StartTime.Add(-time.Duration(warmupBars) * duration)
 	log = log.With("exchange", bt.Exchange, "symbol", bt.Symbol, "timeframe", bt.Timeframe,
 		"start", bt.StartTime, "end", bt.EndTime)
@@ -169,6 +167,20 @@ func (e *Engine) run(ctx context.Context, id uuid.UUID, log *slog.Logger) error 
 		return fmt.Errorf("no closed candles returned for the selected period")
 	}
 	_ = e.store.UpdateBacktestProgress(ctx, id, 30, 0)
+
+	// Real-time simulation needs the intrabar path of every replayed candle, so
+	// the mode is resolved before the loop, not inside it.
+	calcMode, fidelity, fidelityNote := backtestCalculationMode(bt)
+	realtime := calcMode == domain.DataModeRealTime
+	steps := 1
+	if realtime {
+		steps = intrabarSteps
+		fidelity = domain.BacktestFidelitySimulated
+		fidelityNote = "Real-time mode simulated from OHLC: each candle is replayed as an intrabar path " +
+			"(open → first extreme → second extreme → close) and the provisional indicators are recalculated at every step, " +
+			"the same way the live manager does on each tick. Tick order inside a candle is not recorded in historical data, " +
+			"so a rare sequence inside the candle can still differ from live."
+	}
 
 	inRange := make([]domain.Candle, 0, len(candles))
 	for _, c := range candles {
@@ -185,12 +197,19 @@ func (e *Engine) run(ctx context.Context, id uuid.UUID, log *slog.Logger) error 
 
 	inds := strategy.NewIndicatorSet(algoCfg)
 	var snap strategy.Snapshot
+	warmupUsed := 0
 	for _, c := range candles {
 		if !c.OpenTime.Before(bt.StartTime) {
 			break
 		}
 		snap = inds.Update(c)
+		warmupUsed++
 	}
+	// Parity diagnostics: the first and last indicator values of the replayed
+	// period are recorded so a live session and a backtest can be compared
+	// numerically instead of by eye.
+	var firstSnap strategy.Snapshot
+	haveFirst := false
 
 	engine := algorithm.New(algoCfg, bt.Exchange, bt.Symbol, bt.Timeframe)
 	if snap.HARSI.Ready {
@@ -202,19 +221,18 @@ func (e *Engine) run(ctx context.Context, id uuid.UUID, log *slog.Logger) error 
 	lastInRange := inRange[len(inRange)-1]
 	lastProgress := time.Now()
 
-	// Calculation mode. The backtester replays closed OHLCV candles only, so it
-	// can reproduce the candle-close mode exactly. Real-time mode is accepted,
-	// but it is then evaluated on closed candles as well: without tick data the
-	// forming candle cannot be reconstructed, and the run is labelled
-	// approximate in its summary instead of being presented as a real-time
-	// simulation.
-	calcMode, fidelity, fidelityNote := backtestCalculationMode(bt)
-
 	for i, c := range inRange {
 		prevCurrent := engine.Current()
 		snap = inds.Update(c)
+		if !haveFirst && snap.HARSI.Ready {
+			firstSnap = snap
+			haveFirst = true
+		}
 		if snap.HARSI.Ready {
 			engine.Process(strategy.InputFrom(c, snap))
+		}
+		if realtime {
+			simulateIntrabar(engine, inds, c, snap, steps)
 		}
 
 		if open != nil && prevCurrent != nil && prevCurrent == open.signal && prevCurrent.ExitTime != nil && prevCurrent.ExitPrice != nil {
@@ -257,6 +275,19 @@ func (e *Engine) run(ctx context.Context, id uuid.UUID, log *slog.Logger) error 
 
 	trades, summary := buildResults(rawTrades, bt)
 	summary.CalculationMode = calcMode
+	summary.WarmupBarsUsed = warmupUsed
+	if haveFirst {
+		summary.FirstHARSIOpen = firstSnap.HARSI.Open
+		summary.FirstHARSIClose = firstSnap.HARSI.Close
+	}
+	if snap.HARSI.Ready {
+		summary.LastHARSIOpen = snap.HARSI.Open
+		summary.LastHARSIClose = snap.HARSI.Close
+		summary.LastHARSIColor = snap.HARSI.Color
+	}
+	summary.LastPriceEMA = snap.CT.PriceEMA
+	summary.LastPricePosition = snap.CT.PricePosition
+	summary.LastClosePrice = lastInRange.Close
 	summary.Fidelity = fidelity
 	summary.FidelityNote = fidelityNote
 	if err := e.store.CompleteBacktest(ctx, id, summary, trades, len(inRange)); err != nil {
@@ -421,4 +452,75 @@ func buildResults(raw []rawTrade, bt domain.Backtest) ([]domain.BacktestTrade, d
 		summary.TotalReturnPct = 0
 	}
 	return trades, summary
+}
+
+// intrabarSteps is how many provisional steps each candle is replayed in when a
+// real-time run is simulated. Four steps (open, first extreme, second extreme,
+// close) is the most a single OHLC candle can support: the true tick order
+// between the high and the low is not recorded, and more steps would invent
+// information rather than use it.
+const intrabarSteps = 4
+
+// intrabarPath returns the price path a closed candle is replayed along. The
+// direction of the bar decides which extreme came first: a bullish candle moves
+// up before it retraces, a bearish one moves down first. That is the convention
+// every OHLC-only simulator has to choose, and it is the one that does not
+// contradict the candle's own open/close.
+func intrabarPath(c domain.Candle) []float64 {
+	if c.High <= 0 || c.Low <= 0 {
+		return nil
+	}
+	first, second := c.High, c.Low
+	if c.Close < c.Open {
+		first, second = c.Low, c.High
+	}
+	return []float64{c.Open, first, second, c.Close}
+}
+
+// simulateIntrabar replays one closed candle as a sequence of forming-candle
+// steps and feeds each step to the engine.
+//
+// The confirmed indicator state is never mutated: every step is a preview on top
+// of it (strategy.IndicatorSet.Preview clones the indicators), which is exactly
+// what the live manager does on every tick. The engine therefore sees the same
+// kind of event in a backtest as it does live.
+func simulateIntrabar(engine *algorithm.Engine, inds *strategy.IndicatorSet, c domain.Candle, snap strategy.Snapshot, steps int) {
+	if !snap.HARSI.Ready || engine == nil || inds == nil {
+		return
+	}
+	path := intrabarPath(c)
+	if len(path) == 0 {
+		return
+	}
+	if steps > 0 && steps < len(path) {
+		path = path[:steps]
+	}
+	// The provisional candle is the forming one: it has not closed yet, so the
+	// engine treats it as the current open candle and only the intrabar rules
+	// (the extreme exit) act on it.
+	engine.SetCalculationMode(domain.DataModeRealTime)
+	defer engine.SetCalculationMode(domain.DataModeCandleClose)
+
+	forming := c
+	forming.Closed = false
+	for i, price := range path {
+		if i == 0 {
+			continue // the open price is the confirmed candle's own open
+		}
+		forming.Close = price
+		if i == 1 && price > forming.Open {
+			forming.High = price
+		}
+		if i >= 2 && price > forming.High {
+			forming.High = price
+		}
+		if price < forming.Low {
+			forming.Low = price
+		}
+		preview := inds.Preview(forming)
+		if !preview.HARSI.Ready {
+			continue
+		}
+		engine.SimulateTick(strategy.InputFrom(forming, preview), price)
+	}
 }

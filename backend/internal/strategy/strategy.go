@@ -18,6 +18,28 @@ type Snapshot struct {
 	CT    indicators.CTVolumeOutput
 }
 
+// WarmupBars is the single definition of how many confirmed candles the
+// indicators need before their values are converged. The live manager and the
+// backtester both use it, so the two paths cannot drift apart.
+//
+// RSI (Wilder) and the HARSI open recursion are both exponentially weighted:
+// the HARSI open `(prevOpen*smoothing + prevClose)/(smoothing+1)` halves its
+// residual error every ~smoothing/ln2 bars, so the requirement grows with the
+// smoothing factor and is not a small constant.
+func WarmupBars(cfg domain.AlgoConfig) int {
+	need := cfg.RSILength + cfg.OpenSmoothing + cfg.CTMALength + 100
+	// Ten times the smoothing half-life, with a floor that comfortably covers
+	// the default settings.
+	converged := cfg.OpenSmoothing*15 + 4*cfg.RSILength + cfg.CTMALength + 200
+	if converged > need {
+		need = converged
+	}
+	if need < 300 {
+		need = 300
+	}
+	return need
+}
+
 func NewIndicatorSet(cfg domain.AlgoConfig) *IndicatorSet {
 	return &IndicatorSet{
 		HARSI: indicators.NewHARSI(cfg.RSILength, cfg.OpenSmoothing),
@@ -39,6 +61,13 @@ func (s *IndicatorSet) Preview(c domain.Candle) Snapshot {
 	h := s.HARSI.Clone().Update(c.High, c.Low, c.Close)
 	ct := s.CT.Clone().Update(c.Open, c.High, c.Low, c.Close, c.Volume)
 	return Snapshot{HARSI: h, CT: ct}
+}
+
+// Clone returns a deep copy of the indicator set. It is used to replay a
+// confirmed candle a second time (for an entry-gate check) without disturbing
+// the authoritative indicator state.
+func (s *IndicatorSet) Clone() *IndicatorSet {
+	return &IndicatorSet{HARSI: s.HARSI.Clone(), CT: s.CT.Clone()}
 }
 
 func InputFrom(c domain.Candle, snap Snapshot) algorithm.Input {

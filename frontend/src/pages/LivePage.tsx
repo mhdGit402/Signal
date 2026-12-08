@@ -42,6 +42,7 @@ import { IndicatorPanel } from '@/components/IndicatorPanel'
 import { PriceChart } from '@/components/PriceChart'
 import { SignalTable } from '@/components/SignalTable'
 import { StateMachine } from '@/components/StateMachine'
+import { DevelopingSetupsPanel } from '@/components/DevelopingSetupsPanel'
 import { Badge, Button, Card, CardBody, CardHeader, EmptyState, Select, SectionTitle, Spinner } from '@/components/ui'
 
 const EXCHANGES = ['binance', 'bybit', 'okx'] as const
@@ -564,6 +565,8 @@ export function LivePage() {
                   </div>
                 </CardBody>
               </Card>
+
+              <DevelopingSetupsPanel setups={snapshot.developingSetups ?? []} />
 
               <Card>
                 <CardHeader

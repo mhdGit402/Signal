@@ -26,6 +26,49 @@ export type SignalState =
   | 'COMPLETED'
   | 'INVALIDATED'
 
+/**
+ * SetupState is the detection lifecycle. It is separate from a signal's state:
+ * a setup can be forming while another trade is open, and it produces at most
+ * one signal.
+ */
+export type SetupState =
+  | 'WAITING_FOR_EXTREME'
+  | 'EXTREME_REACHED'
+  | 'WAITING_FOR_COLOR_REVERSAL'
+  | 'COLOR_REVERSAL_CONFIRMED'
+  | 'WAITING_FOR_EMA_CONFIRMATION'
+  | 'ENTRY_CONFIRMED'
+  | 'INVALIDATED'
+  | 'EXPIRED'
+
+/** Setup is a detection in progress, tracked independently of the active trade. */
+export interface Setup {
+  id: string
+  exchange: string
+  symbol: string
+  timeframe: Timeframe
+  direction: Direction
+  state: SetupState
+  entrySensitivity: EntrySensitivity
+  exitSensitivity: ExitSensitivity
+  createdAt: string
+  updatedAt: string
+  extremeTime?: string
+  extremeZone?: 'POSITIVE' | 'NEGATIVE'
+  extremeValue?: number
+  reversalTime?: string
+  reversalColor?: string
+  reversalValue?: number
+  emaTime?: string
+  emaPrice?: number
+  emaValue?: number
+  calculationMode?: CalculationMode
+  signalId?: string
+  invalidationReason?: string
+  sourceEventTime?: string
+  sessionId?: string
+}
+
 export interface Candle {
   exchange: string
   symbol: string
@@ -250,6 +293,8 @@ export interface LiveSnapshot {
   current?: Signal
   active?: Signal
   recentSignals: Signal[]
+  /** Detections in progress, shown separately from the active trade. */
+  developingSetups?: Setup[]
   exitPending?: ExitPending
   error?: string
   updatedAt: string

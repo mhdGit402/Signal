@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -35,13 +36,23 @@ type Engine struct {
 	symbol    string
 	timeframe string
 
+	// state is the ACTIVE TRADE lifecycle state. It is independent of the
+	// setups below: an open trade never blocks a new opposite-direction setup.
 	state   domain.SignalState
 	current *domain.Signal
 	signals []*domain.Signal
 
+	// setups are developing signals tracked in parallel with the active trade.
+	// Each one walks its own state machine; confirming one creates a signal
+	// without touching the trade that is already open.
+	setups      []*domain.Setup
+	setupByID   map[uuid.UUID]*domain.Setup
+	setupColors map[uuid.UUID]string
+
 	prevOsc      float64
 	hasPrevOsc   bool
 	prevColor    string
+	realtime     bool
 	prevClose    float64
 	hasPrevClose bool
 
@@ -55,11 +66,13 @@ type Engine struct {
 
 func New(cfg domain.AlgoConfig, exchange, symbol, timeframe string) *Engine {
 	return &Engine{
-		cfg:       cfg,
-		exchange:  exchange,
-		symbol:    symbol,
-		timeframe: timeframe,
-		state:     domain.StateIdle,
+		cfg:         cfg,
+		exchange:    exchange,
+		symbol:      symbol,
+		timeframe:   timeframe,
+		state:       domain.StateIdle,
+		setupByID:   map[uuid.UUID]*domain.Setup{},
+		setupColors: map[uuid.UUID]string{},
 	}
 }
 
@@ -95,6 +108,16 @@ func (e *Engine) SignalStart() time.Time {
 	return e.boundary.SignalStart
 }
 
+// Process evaluates one market-data event.
+//
+// Two independent lifecycles run here on the same event:
+//
+//  1. the active trade, which only consumes its own exit rules;
+//  2. every developing setup, which walks the entry sequence regardless of
+//     whether a trade is open.
+//
+// Neither can block the other. A trade completing and a setup confirming may
+// happen on the same event.
 func (e *Engine) Process(in Input) {
 	if !in.Ready {
 		return
@@ -109,6 +132,18 @@ func (e *Engine) Process(in Input) {
 	case domain.StateWaitingExitExtreme, domain.StateEntryConfirmed, domain.StateExitReversalDetected:
 		e.processWaitingExit(in)
 	}
+
+	// Setups are evaluated after the trade so a trade that just completed frees
+	// its direction, but never instead of the trade: both run on every event.
+	// A qualifying crossing opens a setup for the direction the trade is not
+	// using; every developing setup then advances on the same event, so several
+	// conditions satisfied by one candle are all consumed by it.
+	e.maybeCreateSetups(in, e.boundaryMode())
+	e.advanceSetups(in)
+	// A setup that reached ENTRY_CONFIRMED on this event becomes a normal signal
+	// immediately, whether or not another trade is still open.
+	e.confirmReadySetups(in)
+
 	e.prevOsc = in.HARSIClose
 	e.hasPrevOsc = true
 	e.prevColor = in.HARSIColor
@@ -166,6 +201,12 @@ func (e *Engine) Restore(sig domain.Signal) bool {
 	e.current = &restored
 	e.state = state
 	e.signals = append(e.signals, e.current)
+
+	// The previous-candle context (prevOsc / prevColor / prevClose) is NOT
+	// taken from the restored trade. It belongs to the market data, not to the
+	// trade: the live manager seeds it from the warm-up before restoring, and
+	// overwriting it here with the trade's own extreme value would corrupt the
+	// crossing detection the exit rule depends on.
 	return true
 }
 
@@ -188,6 +229,8 @@ func (e *Engine) processIdle(in Input) {
 	if !e.entryEligible(in) {
 		return
 	}
+	// With no trade open every qualifying direction may form a setup.
+	e.maybeCreateSetups(in, e.boundaryMode())
 	sig := e.detectSetup(in)
 	if sig == nil {
 		return
@@ -229,23 +272,27 @@ func (e *Engine) detectSetup(in Input) *domain.Signal {
 		Timeframe:        e.timeframe,
 		EntrySensitivity: e.cfg.EntrySensitivity,
 		ExitSensitivity:  e.cfg.ExitSensitivity,
-		Direction:        direction,
-		Status:           domain.StatusExtremeDetected,
-		State:            domain.StateExtremeDetected,
-		ExtremeZone:      domain.Zone(zone),
-		ExtremeValue:     in.HARSIClose,
-		ExtremeTime:      candle.OpenTime.UTC(),
-		ExtremeCandle:    &candle,
-		Leverage:         e.cfg.Leverage,
-		Capital:          e.cfg.Capital,
-		RSILength:        e.cfg.RSILength,
-		OpenSmoothing:    e.cfg.OpenSmoothing,
-		CTMALength:       e.cfg.CTMALength,
-		UpperBand:        e.cfg.UpperBand,
-		UpperExtreme:     e.cfg.UpperExtreme,
-		LowerBand:        e.cfg.LowerBand,
-		LowerExtreme:     e.cfg.LowerExtreme,
-		ConfigHash:       ConfigFingerprint(e.cfg),
+		// The exit rule is captured now and never re-read from the live
+		// configuration, so an open trade keeps the sensitivity it was created
+		// with even if the global setting changes underneath it.
+		ExitEffectiveSensitivity: e.cfg.ExitSensitivity,
+		Direction:                direction,
+		Status:                   domain.StatusExtremeDetected,
+		State:                    domain.StateExtremeDetected,
+		ExtremeZone:              domain.Zone(zone),
+		ExtremeValue:             in.HARSIClose,
+		ExtremeTime:              candle.OpenTime.UTC(),
+		ExtremeCandle:            &candle,
+		Leverage:                 e.cfg.Leverage,
+		Capital:                  e.cfg.Capital,
+		RSILength:                e.cfg.RSILength,
+		OpenSmoothing:            e.cfg.OpenSmoothing,
+		CTMALength:               e.cfg.CTMALength,
+		UpperBand:                e.cfg.UpperBand,
+		UpperExtreme:             e.cfg.UpperExtreme,
+		LowerBand:                e.cfg.LowerBand,
+		LowerExtreme:             e.cfg.LowerExtreme,
+		ConfigHash:               ConfigFingerprint(e.cfg),
 		ConfigSnapshot: map[string]any{
 			"entrySensitivity": e.cfg.EntrySensitivity,
 			"exitSensitivity":  e.cfg.ExitSensitivity,
@@ -279,6 +326,7 @@ func (e *Engine) detectSetup(in Input) *domain.Signal {
 }
 
 func (e *Engine) processExtreme(in Input) {
+	e.maybeCreateSetups(in, e.boundaryMode())
 	sig := e.current
 	if sig == nil {
 		e.state = domain.StateIdle
@@ -312,6 +360,7 @@ func (e *Engine) processExtreme(in Input) {
 }
 
 func (e *Engine) processWaitingEntry(in Input) {
+	e.maybeCreateSetups(in, e.boundaryMode())
 	sig := e.current
 	if sig == nil {
 		e.state = domain.StateIdle
@@ -372,15 +421,20 @@ func (e *Engine) processWaitingExit(in Input) {
 	// touch. On confirmed candles this is the candle whose oscillator touches
 	// the extreme; the live manager additionally triggers the same rule on the
 	// provisional intrabar oscillator before the candle closes.
-	if e.cfg.ExitSensitivity == domain.ExitSensitivityExtreme {
+	//
+	// The decision uses the sensitivity captured when the trade was created, not
+	// the current global setting: changing the setting must never rewrite the
+	// exit rule of a trade that is already open.
+	if e.effectiveExitSensitivity(sig) == domain.ExitSensitivityExtreme {
 		if sig.ExitExtremeTime == nil && e.exitExtremeReached(sig, in.HARSIClose) {
 			t := in.Candle.OpenTime.UTC()
 			v := in.HARSIClose
 			sig.ExitExtremeTime = &t
 			sig.ExitExtremeValue = &v
+			e.recordExitDetection(sig, in, domain.ExitTriggerCandleClose, in.Candle.Close, v, t, e.boundaryMode())
 			e.emit(sig, "EXIT_EXTREME_DETECTED", domain.StateWaitingExitExtreme, domain.StateWaitingExitExtreme, in,
 				in.Candle.Close, in.HARSIClose, "opposite extreme reached; extreme exit sensitivity closes immediately", nil)
-			e.closeTrade(sig, in, in.Candle.Close, t, &in.Candle, "EXIT_EXTREME",
+			e.closeTrade(sig, in, in.Candle.Close, t, &in.Candle, domain.ExitReasonOppositeExtremeTouched,
 				domain.StateWaitingExitExtreme, in.Candle.OpenTime.UTC())
 		}
 		return
@@ -394,6 +448,7 @@ func (e *Engine) processWaitingExit(in Input) {
 			v := in.HARSIClose
 			sig.ExitExtremeTime = &t
 			sig.ExitExtremeValue = &v
+			e.recordExitDetection(sig, in, domain.ExitTriggerCandleClose, in.Candle.Close, v, t, e.boundaryMode())
 			e.emit(sig, "EXIT_EXTREME_DETECTED", domain.StateWaitingExitExtreme, domain.StateWaitingExitExtreme, in,
 				in.Candle.Close, in.HARSIClose, "opposite extreme reached; waiting for exit reversal candle", nil)
 		}
@@ -431,7 +486,9 @@ func (e *Engine) ExitAtPrice(in Input, price float64, at time.Time, reason strin
 	if sig == nil || sig.ExitTime != nil || sig.EntryPrice == nil || price <= 0 {
 		return false
 	}
-	if e.boundarySet && !e.boundary.QualifiesLiveEvent(at) {
+	// Forward-only: the intrabar rule only ever sees live events observed after
+	// the boundary. A zero time means "now", which is always after it.
+	if e.boundarySet && !at.IsZero() && !e.boundary.QualifiesLiveEvent(at) {
 		return false
 	}
 	switch e.state {
@@ -444,15 +501,36 @@ func (e *Engine) ExitAtPrice(in Input, price float64, at time.Time, reason strin
 	}
 	sig.ExitExtremeTime = timePtr(at)
 	sig.ExitExtremeValue = floatPtr(in.HARSIClose)
+	e.recordExitDetection(sig, in, domain.ExitTriggerIntrabar, price, in.HARSIClose, at, e.boundaryMode())
+	// Extreme sensitivity always reports the same reason, so a touch is
+	// distinguishable from a candle-close exit in history and reports.
+	if reason == "EXIT_EXTREME" {
+		reason = domain.ExitReasonOppositeExtremeTouched
+	}
 	if sig.ExitReason == "" {
 		sig.ExitReason = reason
 	}
 	e.emit(sig, "EXIT_EXTREME_DETECTED", e.state, domain.StateWaitingExitExtreme,
 		in, price, in.HARSIClose, "opposite extreme reached on real-time price; closing trade immediately",
-		map[string]any{"reason": reason, "source": "realtime"})
+		map[string]any{"reason": reason, "source": "realtime", "observedOscillator": in.HARSIClose,
+			"exitThreshold": e.exitThreshold(sig)})
 	exitCandle := in.Candle
 	e.closeTrade(sig, in, price, at, &exitCandle, reason, domain.StateWaitingExitExtreme, at)
 	return true
+}
+
+// SimulateTick feeds one intrabar price observation of the forming candle to the
+// engine. It is the backtest counterpart of a live tick: the extreme-exit rule is
+// the only rule that may act on it, and the trade is closed at the observed price
+// exactly as it is live.
+func (e *Engine) SimulateTick(in Input, price float64) bool {
+	if e.current == nil || e.current.Status != domain.StatusActive || price <= 0 {
+		return false
+	}
+	if !in.Ready || !e.ExitExtremeReached(e.current, in.HARSIClose) {
+		return false
+	}
+	return e.ExitAtPrice(in, price, in.Candle.OpenTime, "EXIT_EXTREME")
 }
 
 // ExitExtremeReached reports whether the supplied oscillator value has reached
@@ -571,12 +649,129 @@ func (e *Engine) oppositeExtremeReached(sig *domain.Signal, curr float64) bool {
 	return e.crossedPositive(curr)
 }
 
-func (e *Engine) exitExtremeReached(sig *domain.Signal, curr float64) bool {
-	// Exit extremes always use the outer threshold, independent of sensitivity.
-	if sig.Direction == domain.Short {
-		return curr <= e.cfg.LowerExtreme
+// effectiveExitSensitivity is the sensitivity a trade's exit actually uses.
+//
+// It is captured when the trade is created and never re-read from the live
+// configuration, so changing the global setting cannot silently rewrite the
+// rules of a trade that is already open. A trade restored from the database
+// keeps the value it was created with.
+func (e *Engine) effectiveExitSensitivity(sig *domain.Signal) string {
+	if sig != nil && sig.ExitEffectiveSensitivity != "" {
+		return sig.ExitEffectiveSensitivity
 	}
-	return curr >= e.cfg.UpperExtreme
+	if sig != nil && sig.ExitSensitivity != "" {
+		return sig.ExitSensitivity
+	}
+	return e.cfg.ExitSensitivity
+}
+
+// ExitExtremeReachedFor reports whether the oscillator has reached the exit
+// extreme for this trade under the trade's own captured sensitivity.
+func (e *Engine) ExitExtremeReachedFor(sig *domain.Signal, oscillator float64) bool {
+	return e.exitExtremeReached(sig, oscillator)
+}
+
+func (e *Engine) exitExtremeReached(sig *domain.Signal, curr float64) bool {
+	// A short trade exits at the lower extreme, a long trade at the upper one.
+	if exitReached(sig.Direction, curr, e.exitThreshold(sig)) {
+		return true
+	}
+	// Extreme exit sensitivity: the touch is an extreme reading, so it counts
+	// whichever side of the oscillator it appears on. The outer opposite extreme
+	// is the primary trigger; a reading past the extreme the setup came from also
+	// means the move has run its course and the trade is over. Regular sensitivity
+	// keeps the outer opposite extreme only.
+	if e.effectiveExitSensitivity(sig) == domain.ExitSensitivityExtreme {
+		return math.Abs(curr) >= e.exitThreshold(sig)
+	}
+	return false
+}
+
+// exitReached is the arithmetic of exitExtremeReached, extracted so it can be
+// covered directly: the comparison alone decides the rule, and it must not
+// depend on the caller.
+func exitReached(direction domain.Direction, curr, threshold float64) bool {
+	if direction == domain.Short {
+		return curr <= threshold
+	}
+	return curr >= threshold
+}
+
+// exitThreshold is the oscillator boundary an active trade must reach to exit.
+//
+// It is always the OUTER extreme on the opposite side of the trade and is
+// independent of the entry sensitivity, so a "high" entry sensitivity (which
+// detects setups beyond the extreme) cannot make the exit unreachable.
+func (e *Engine) exitThreshold(sig *domain.Signal) float64 {
+	if sig.Direction == domain.Short {
+		return e.cfg.LowerExtreme
+	}
+	return e.cfg.UpperExtreme
+}
+
+// EffectiveExitSensitivity reports the exit rule this trade is actually running
+// under: the sensitivity captured when it was created, never the live setting.
+func (e *Engine) EffectiveExitSensitivity(sig *domain.Signal) string {
+	return e.effectiveExitSensitivity(sig)
+}
+
+// ExitThreshold reports the oscillator boundary the active trade must reach.
+func (e *Engine) ExitThreshold(sig *domain.Signal) float64 { return e.exitThreshold(sig) }
+
+// boundaryMode reports which calculation mode is in force for this engine.
+// The engine itself is mode-agnostic: it is told by the live manager (real-time
+// provisional evaluation) or runs on closed candles only (candle-close mode and
+// backtests). It is recorded on the signal for diagnostics.
+func (e *Engine) boundaryMode() string {
+	if e.realtime {
+		return domain.DataModeRealTime
+	}
+	return domain.DataModeCandleClose
+}
+
+// SetCalculationMode records which calculation mode evaluates this engine.
+func (e *Engine) SetCalculationMode(mode string) {
+	e.realtime = mode == domain.DataModeRealTime
+}
+
+// recordExitDetection stores exactly what the exit rule saw when it fired:
+// the zone that armed the trade, the threshold it compared against, the
+// observed oscillator and price, the trigger source and the event time.
+func (e *Engine) recordExitDetection(sig *domain.Signal, in Input, trigger string,
+	price, oscillator float64, at time.Time, mode string) {
+	if sig == nil {
+		return
+	}
+	if trigger != "" {
+		sig.ExitTrigger = trigger
+	}
+	if mode != "" {
+		sig.ExitCalculationMode = mode
+	}
+	if !at.IsZero() {
+		t := at.UTC()
+		sig.ExitEventTime = &t
+	}
+	// The detected zone is the oscillator side the trade actually exited on, not
+	// the side the trade is on: an exit can be observed at either extreme.
+	zone := domain.ZoneNegative
+	if oscillator > 0 {
+		zone = domain.ZonePositive
+	}
+	sig.ExitDetectedZone = string(zone)
+	// The recorded threshold is the boundary of the zone the exit was observed on.
+	threshold := e.exitThreshold(sig)
+	if zone == domain.ZonePositive {
+		threshold = e.cfg.UpperExtreme
+	} else {
+		threshold = e.cfg.LowerExtreme
+	}
+	sig.ExitThreshold = &threshold
+	sig.ExitObservedOscillator = floatPtr(oscillator)
+	sig.ExitObservedPrice = floatPtr(price)
+	if sig.ExitEffectiveSensitivity == "" {
+		sig.ExitEffectiveSensitivity = e.effectiveExitSensitivity(sig)
+	}
 }
 
 // isBullish / isBearish apply the Pine source's candle classification to a
@@ -680,3 +875,9 @@ func statusForState(state domain.SignalState) domain.SignalStatus {
 		return domain.StatusExtremeDetected
 	}
 }
+
+// LowerExtremeForTest exposes the configured lower extreme for tests.
+func (e *Engine) LowerExtremeForTest() float64 { return e.cfg.LowerExtreme }
+
+// UpperExtremeForTest exposes the configured upper extreme for tests.
+func (e *Engine) UpperExtremeForTest() float64 { return e.cfg.UpperExtreme }

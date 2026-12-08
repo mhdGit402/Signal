@@ -262,12 +262,9 @@ func (m *Manager) configuredTasks() []streamTask {
 // warmupCandles is the number of confirmed candles used only to initialize
 // indicator state. It always covers every rolling window with headroom.
 func (m *Manager) warmupCandles(cfg domain.AlgoConfig) int {
-	want := cfg.RSILength + cfg.OpenSmoothing + cfg.CTMALength + 100
+	want := strategy.WarmupBars(cfg)
 	if m.cfg.WarmupCandles > want {
 		return m.cfg.WarmupCandles
-	}
-	if want < 100 {
-		want = 100
 	}
 	return want
 }
@@ -333,6 +330,25 @@ func (m *Manager) initializeLocked(ss *streamRuntime, task streamTask, algoCfg d
 					m.log.Info("recovered active trade",
 						"exchange", task.exchange, "symbol", task.symbol, "timeframe", task.timeframe,
 						"signal", open.ID, "status", open.Status)
+				}
+			}
+		}
+	}
+
+	// Recover developing setups. A setup is not a signal: it is detection in
+	// progress, so restoring one never creates a row in Signal History and never
+	// replays the events that produced it. It continues from the state and the
+	// latched conditions it was persisted with.
+	if recovered {
+		if setups, err := m.store.DevelopingSetups(context.Background()); err == nil {
+			for _, st := range setups {
+				if st.Exchange != task.exchange || st.Symbol != task.symbol || st.Timeframe != task.timeframe {
+					continue
+				}
+				if engine.RestoreSetup(st) {
+					m.log.Info("recovered developing setup",
+						"exchange", task.exchange, "symbol", task.symbol, "timeframe", task.timeframe,
+						"setup", st.ID, "state", st.State)
 				}
 			}
 		}

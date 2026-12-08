@@ -24,6 +24,9 @@ const signalColumns = `id, exchange_code, symbol, timeframe, entry_sensitivity, 
 	rsi_length, open_smoothing, ct_ma_length, upper_band, upper_extreme, lower_band, lower_extreme,
 	COALESCE(config_snapshot,'{}'::jsonb), config_hash,
 	COALESCE(session_id,''), COALESCE(generation_mode,''), generated_at, source_event_time,
+	COALESCE(exit_effective_sensitivity,''), COALESCE(exit_detected_zone,''), exit_threshold,
+	exit_observed_oscillator, exit_observed_price, COALESCE(exit_trigger,''), COALESCE(exit_calculation_mode,''),
+	exit_event_time, setup_id, opened_while_active,
 	created_at, updated_at`
 
 func decodeCandle(raw []byte) *domain.Candle {
@@ -68,6 +71,9 @@ func scanSignal(row interface{ Scan(...any) error }) (domain.Signal, error) {
 		&s.RSILength, &s.OpenSmoothing, &s.CTMALength, &s.UpperBand, &s.UpperExtreme, &s.LowerBand, &s.LowerExtreme,
 		&cfgRaw, &s.ConfigHash,
 		&s.SessionID, &s.GenerationMode, &s.GeneratedAt, &s.SourceEventTime,
+		&s.ExitEffectiveSensitivity, &s.ExitDetectedZone, &s.ExitThreshold,
+		&s.ExitObservedOscillator, &s.ExitObservedPrice, &s.ExitTrigger, &s.ExitCalculationMode,
+		&s.ExitEventTime, &s.SetupID, &s.OpenedWhileActive,
 		&s.CreatedAt, &s.UpdatedAt,
 	); err != nil {
 		return s, err
@@ -100,11 +106,14 @@ func (s *Store) UpsertSignal(ctx context.Context, sig *domain.Signal, events []d
 			exit_time, exit_price, exit_candle, exit_reason, invalidation_reason, last_price, unrealized_pnl, realized_pnl,
 			pnl_pct, quantity, margin, leverage, fees, capital, rsi_length, open_smoothing, ct_ma_length,
 			upper_band, upper_extreme, lower_band, lower_extreme, config_snapshot, config_hash,
-			session_id, generation_mode, generated_at, source_event_time
+			session_id, generation_mode, generated_at, source_event_time,
+			exit_effective_sensitivity, exit_detected_zone, exit_threshold, exit_observed_oscillator,
+			exit_observed_price, exit_trigger, exit_calculation_mode, exit_event_time,
+			setup_id, opened_while_active
 		) VALUES (
 			$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,
 			$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42,$43,$44::jsonb,$45,
-			$46,$47,$48,$49
+			$46,$47,$48,$49,$50,$51,$52,$53,$54,$55,$56,$57,$58,$59
 		)
 		ON CONFLICT (exchange_code, symbol, timeframe, direction, extreme_time, config_hash) DO UPDATE SET
 			entry_sensitivity=EXCLUDED.entry_sensitivity, exit_sensitivity=EXCLUDED.exit_sensitivity,
@@ -129,7 +138,22 @@ func (s *Store) UpsertSignal(ctx context.Context, sig *domain.Signal, events []d
 			session_id=COALESCE(signals.session_id, EXCLUDED.session_id),
 			generation_mode=COALESCE(signals.generation_mode, EXCLUDED.generation_mode),
 			generated_at=COALESCE(signals.generated_at, EXCLUDED.generated_at),
-			source_event_time=COALESCE(signals.source_event_time, EXCLUDED.source_event_time)
+			source_event_time=COALESCE(signals.source_event_time, EXCLUDED.source_event_time),
+			-- The captured sensitivity is written once, like the rest of the
+			-- provenance: a later lifecycle update may never relabel how an open
+			-- trade's exit was configured when it was created.
+			exit_effective_sensitivity=COALESCE(signals.exit_effective_sensitivity, EXCLUDED.exit_effective_sensitivity),
+			exit_detected_zone=COALESCE(EXCLUDED.exit_detected_zone, signals.exit_detected_zone),
+			exit_threshold=COALESCE(EXCLUDED.exit_threshold, signals.exit_threshold),
+			exit_observed_oscillator=COALESCE(EXCLUDED.exit_observed_oscillator, signals.exit_observed_oscillator),
+			exit_observed_price=COALESCE(EXCLUDED.exit_observed_price, signals.exit_observed_price),
+			exit_trigger=COALESCE(EXCLUDED.exit_trigger, signals.exit_trigger),
+			exit_calculation_mode=COALESCE(EXCLUDED.exit_calculation_mode, signals.exit_calculation_mode),
+			exit_event_time=COALESCE(EXCLUDED.exit_event_time, signals.exit_event_time),
+			-- A signal keeps the setup that produced it, and the flag that says it
+			-- was confirmed while another trade was open. Both are written once.
+			setup_id=COALESCE(signals.setup_id, EXCLUDED.setup_id),
+			opened_while_active=signals.opened_while_active OR EXCLUDED.opened_while_active
 		RETURNING id`,
 		sig.ID, sig.Exchange, sig.Symbol, sig.Timeframe, sig.EntrySensitivity, sig.ExitSensitivity,
 		sig.Direction, sig.Status, sig.State, sig.ExtremeZone,
@@ -140,7 +164,11 @@ func (s *Store) UpsertSignal(ctx context.Context, sig *domain.Signal, events []d
 		sig.RealizedPnL, sig.PnLPct, sig.Quantity, sig.Margin, sig.Leverage, sig.Fees, sig.Capital,
 		sig.RSILength, sig.OpenSmoothing, sig.CTMALength, sig.UpperBand, sig.UpperExtreme, sig.LowerBand, sig.LowerExtreme,
 		string(cfgRaw), sig.ConfigHash,
-		nullIfEmpty(sig.SessionID), nullIfEmpty(sig.GenerationMode), sig.GeneratedAt, sig.SourceEventTime).Scan(&id)
+		nullIfEmpty(sig.SessionID), nullIfEmpty(sig.GenerationMode), sig.GeneratedAt, sig.SourceEventTime,
+		nullIfEmpty(sig.ExitEffectiveSensitivity), nullIfEmpty(sig.ExitDetectedZone), sig.ExitThreshold,
+		sig.ExitObservedOscillator, sig.ExitObservedPrice, nullIfEmpty(sig.ExitTrigger),
+		nullIfEmpty(sig.ExitCalculationMode), sig.ExitEventTime,
+		sig.SetupID, sig.OpenedWhileActive).Scan(&id)
 	if err != nil {
 		return uuid.Nil, err
 	}
