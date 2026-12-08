@@ -1,0 +1,53 @@
+
+ //@version=6
+indicator("Custom Volume MA", shorttitle="Volume MA", format=format.volume, overlay=false)
+
+// ==========================================
+// SETTINGS
+// ==========================================
+
+// Volume MA Settings
+maGroup = "Volume MA Settings"
+showMA = input.bool(true, "Show Volume MA", group=maGroup)
+maLength = input.int(20, "MA Length", minval=1, group=maGroup)
+maType = input.string("SMA", "MA Type", options=["SMA", "EMA"], group=maGroup)
+
+// Volume Colors
+colorGroup = "Volume Colors"
+upColor = input.color(color.teal, "Bullish Volume", group=colorGroup)
+downColor = input.color(color.red, "Bearish Volume", group=colorGroup)
+
+// MA Appearance
+maGroupStyle = "MA Appearance"
+maColor = input.color(color.orange, "MA Color", group=maGroupStyle)
+maWidth = input.int(2, "MA Line Width", minval=1, maxval=5, group=maGroupStyle)
+
+// Volume Display
+displayGroup = "Volume Display"
+showVolume = input.bool(true, "Show Volume Bars", group=displayGroup)
+
+// ==========================================
+// CALCULATIONS
+// ==========================================
+
+// Volume
+vol = volume
+
+// Candle direction
+isUp = close >= open
+
+// Volume bar color
+volColor = isUp ? upColor : downColor
+
+// Volume moving average
+volMA = maType == "SMA" ? ta.sma(vol, maLength) : ta.ema(vol, maLength)
+
+// ==========================================
+// PLOTS
+// ==========================================
+
+// Volume histogram
+plot(showVolume ? vol : na, title="Volume", style=plot.style_columns, color=volColor)
+
+// Volume moving average
+plot(showMA ? volMA : na, title="Volume MA", color=maColor, linewidth=maWidth)

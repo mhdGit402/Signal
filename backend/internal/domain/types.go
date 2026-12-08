@@ -1,0 +1,498 @@
+package domain
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+const (
+	Timeframe1m  = "1m"
+	Timeframe5m  = "5m"
+	Timeframe15m = "15m"
+
+	SensitivityRegular = "regular"
+	SensitivityHigh    = "high"
+
+	DataModeCandleClose = "candle_close"
+)
+
+var SupportedTimeframes = []string{Timeframe1m, Timeframe5m, Timeframe15m}
+
+func TimeframeDuration(tf string) (time.Duration, error) {
+	switch tf {
+	case Timeframe1m:
+		return time.Minute, nil
+	case Timeframe5m:
+		return 5 * time.Minute, nil
+	case Timeframe15m:
+		return 15 * time.Minute, nil
+	}
+	return 0, fmt.Errorf("unsupported timeframe %q", tf)
+}
+
+func ValidTimeframe(tf string) bool {
+	_, err := TimeframeDuration(tf)
+	return err == nil
+}
+
+type Candle struct {
+	Exchange  string    `json:"exchange"`
+	Symbol    string    `json:"symbol"`
+	Timeframe string    `json:"timeframe"`
+	OpenTime  time.Time `json:"openTime"`
+	CloseTime time.Time `json:"closeTime"`
+	Open      float64   `json:"open"`
+	High      float64   `json:"high"`
+	Low       float64   `json:"low"`
+	Close     float64   `json:"close"`
+	Volume    float64   `json:"volume"`
+	Closed    bool      `json:"closed"`
+}
+
+func (c Candle) IsClosed(now time.Time) bool {
+	return c.Closed && !c.CloseTime.After(now)
+}
+
+type Ticker struct {
+	Exchange     string    `json:"exchange"`
+	Symbol       string    `json:"symbol"`
+	Price        float64   `json:"price"`
+	Change24hPct float64   `json:"change24hPct"`
+	High24h      float64   `json:"high24h"`
+	Low24h       float64   `json:"low24h"`
+	Volume24h    float64   `json:"volume24h"`
+	Time         time.Time `json:"time"`
+}
+
+type Exchange struct {
+	ID        uuid.UUID      `json:"id"`
+	Code      string         `json:"code"`
+	Name      string         `json:"name"`
+	Enabled   bool           `json:"enabled"`
+	Metadata  map[string]any `json:"metadata,omitempty"`
+	CreatedAt time.Time      `json:"createdAt"`
+	UpdatedAt time.Time      `json:"updatedAt"`
+}
+
+type TradingPair struct {
+	ID         uuid.UUID `json:"id"`
+	Symbol     string    `json:"symbol"`
+	BaseAsset  string    `json:"baseAsset"`
+	QuoteAsset string    `json:"quoteAsset"`
+	Enabled    bool      `json:"enabled"`
+	CreatedAt  time.Time `json:"createdAt"`
+	UpdatedAt  time.Time `json:"updatedAt"`
+}
+
+type LiveConfig struct {
+	Exchange      string    `json:"exchange"`
+	Symbol        string    `json:"symbol"`
+	Timeframes    []string  `json:"timeframes"`
+	Sensitivity   string    `json:"sensitivity"`
+	RSILength     int       `json:"rsiLength"`
+	OpenSmoothing int       `json:"openSmoothing"`
+	CTMALength    int       `json:"ctMaLength"`
+	CTMAType      string    `json:"ctMaType"`
+	DataMode      string    `json:"dataMode"`
+	UpperBand     float64   `json:"upperBand"`
+	UpperExtreme  float64   `json:"upperExtreme"`
+	LowerBand     float64   `json:"lowerBand"`
+	LowerExtreme  float64   `json:"lowerExtreme"`
+	Capital       float64   `json:"capital"`
+	Leverage      float64   `json:"leverage"`
+	FeeRate       float64   `json:"feeRate"`
+	UpdatedAt     time.Time `json:"updatedAt"`
+}
+
+type BacktestConfig struct {
+	InitialCapital float64 `json:"initialCapital"`
+	Symbol         string  `json:"symbol"`
+	Exchange       string  `json:"exchange"`
+	Sensitivity    string  `json:"sensitivity"`
+	Timeframe      string  `json:"timeframe"`
+	StartTime      string  `json:"startTime"`
+	EndTime        string  `json:"endTime"`
+	Timezone       string  `json:"timezone"`
+	Leverage       float64 `json:"leverage"`
+	FeeRate        float64 `json:"feeRate"`
+	CTMALength     int     `json:"ctMaLength"`
+	RSILength      int     `json:"rsiLength"`
+	OpenSmoothing  int     `json:"openSmoothing"`
+}
+
+type AlgoConfig struct {
+	Sensitivity   string
+	RSILength     int
+	OpenSmoothing int
+	CTMALength    int
+	CTMAType      string
+	UpperBand     float64
+	UpperExtreme  float64
+	LowerBand     float64
+	LowerExtreme  float64
+	Capital       float64
+	Leverage      float64
+	FeeRate       float64
+}
+
+func LiveConfigToAlgo(c LiveConfig) AlgoConfig {
+	return AlgoConfig{
+		Sensitivity:   c.Sensitivity,
+		RSILength:     c.RSILength,
+		OpenSmoothing: c.OpenSmoothing,
+		CTMALength:    c.CTMALength,
+		CTMAType:      c.CTMAType,
+		UpperBand:     c.UpperBand,
+		UpperExtreme:  c.UpperExtreme,
+		LowerBand:     c.LowerBand,
+		LowerExtreme:  c.LowerExtreme,
+		Capital:       c.Capital,
+		Leverage:      c.Leverage,
+		FeeRate:       c.FeeRate,
+	}
+}
+
+func (c AlgoConfig) Validate() error {
+	if c.Sensitivity != SensitivityRegular && c.Sensitivity != SensitivityHigh {
+		return errors.New("sensitivity must be regular or high")
+	}
+	if c.RSILength < 2 || c.RSILength > 200 {
+		return errors.New("rsiLength must be between 2 and 200")
+	}
+	if c.OpenSmoothing < 1 || c.OpenSmoothing > 100 {
+		return errors.New("openSmoothing must be between 1 and 100")
+	}
+	if c.CTMALength < 2 || c.CTMALength > 500 {
+		return errors.New("ctMaLength must be between 2 and 500")
+	}
+	if c.UpperBand <= 0 || c.UpperExtreme <= 0 || c.LowerBand >= 0 || c.LowerExtreme >= 0 {
+		return errors.New("extreme bands must straddle zero")
+	}
+	if c.UpperBand >= c.UpperExtreme {
+		return errors.New("upperBand must be less than upperExtreme")
+	}
+	if c.LowerExtreme >= c.LowerBand {
+		return errors.New("lowerExtreme must be less than lowerBand")
+	}
+	if c.Capital <= 0 {
+		return errors.New("capital must be greater than zero")
+	}
+	if c.Leverage < 1 || c.Leverage > 125 {
+		return errors.New("leverage must be between 1 and 125")
+	}
+	if c.FeeRate < 0 || c.FeeRate > 0.1 {
+		return errors.New("feeRate must be between 0 and 0.1")
+	}
+	return nil
+}
+
+func (c *LiveConfig) Validate() error {
+	c.Sensitivity = strings.ToLower(strings.TrimSpace(c.Sensitivity))
+	c.CTMAType = strings.ToUpper(strings.TrimSpace(c.CTMAType))
+	algo := LiveConfigToAlgo(*c)
+	if err := algo.Validate(); err != nil {
+		return err
+	}
+	if c.Exchange == "" {
+		return errors.New("exchange is required")
+	}
+	if c.Symbol == "" {
+		return errors.New("symbol is required")
+	}
+	if len(c.Timeframes) == 0 {
+		return errors.New("at least one timeframe is required")
+	}
+	seen := map[string]bool{}
+	for _, tf := range c.Timeframes {
+		if !ValidTimeframe(tf) {
+			return fmt.Errorf("unsupported timeframe %q", tf)
+		}
+		if seen[tf] {
+			return fmt.Errorf("duplicate timeframe %q", tf)
+		}
+		seen[tf] = true
+	}
+	if c.DataMode == "" {
+		c.DataMode = DataModeCandleClose
+	}
+	if c.DataMode != DataModeCandleClose {
+		return errors.New("V1 only supports candle_close data mode")
+	}
+	if c.CTMAType == "" {
+		c.CTMAType = "SMA"
+	}
+	if c.CTMAType != "SMA" && c.CTMAType != "EMA" {
+		return errors.New("ctMaType must be SMA or EMA")
+	}
+	return nil
+}
+
+func (c *BacktestConfig) Validate() error {
+	c.Sensitivity = strings.ToLower(strings.TrimSpace(c.Sensitivity))
+	algo := AlgoConfig{
+		Sensitivity:   c.Sensitivity,
+		RSILength:     c.RSILength,
+		OpenSmoothing: c.OpenSmoothing,
+		CTMALength:    c.CTMALength,
+		CTMAType:      "SMA",
+		UpperBand:     20,
+		UpperExtreme:  30,
+		LowerBand:     -20,
+		LowerExtreme:  -30,
+		Capital:       c.InitialCapital,
+		Leverage:      c.Leverage,
+		FeeRate:       c.FeeRate,
+	}
+	if err := algo.Validate(); err != nil {
+		return err
+	}
+	if c.Exchange == "" || c.Symbol == "" {
+		return errors.New("exchange and symbol are required")
+	}
+	if !ValidTimeframe(c.Timeframe) {
+		return fmt.Errorf("unsupported timeframe %q", c.Timeframe)
+	}
+	if c.Timezone == "" {
+		c.Timezone = "UTC"
+	}
+	if _, err := time.LoadLocation(c.Timezone); err != nil {
+		return fmt.Errorf("invalid timezone %q", c.Timezone)
+	}
+	return nil
+}
+
+func ParseConfigTime(value, timezone string) (time.Time, error) {
+	if value == "" {
+		return time.Time{}, errors.New("empty datetime")
+	}
+	loc, err := time.LoadLocation(timezone)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("invalid timezone %q: %w", timezone, err)
+	}
+	layouts := []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02T15:04:05",
+		"2006-01-02T15:04",
+		"2006-01-02 15:04:05",
+		"2006-01-02 15:04",
+	}
+	for _, layout := range layouts {
+		var t time.Time
+		if strings.Contains(layout, "Z07") {
+			t, err = time.Parse(layout, value)
+		} else {
+			t, err = time.ParseInLocation(layout, value, loc)
+		}
+		if err == nil {
+			return t.UTC(), nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("cannot parse datetime %q", value)
+}
+
+type Direction string
+
+const (
+	Long  Direction = "LONG"
+	Short Direction = "SHORT"
+)
+
+func (d Direction) Sign() float64 {
+	if d == Long {
+		return 1
+	}
+	return -1
+}
+
+type Zone string
+
+const (
+	ZonePositive Zone = "POSITIVE"
+	ZoneNegative Zone = "NEGATIVE"
+)
+
+type SignalStatus string
+
+const (
+	StatusExtremeDetected     SignalStatus = "EXTREME_DETECTED"
+	StatusWaitingReversal     SignalStatus = "WAITING_REVERSAL"
+	StatusWaitingConfirmation SignalStatus = "WAITING_CONFIRMATION"
+	StatusConfirmed           SignalStatus = "CONFIRMED"
+	StatusActive              SignalStatus = "ACTIVE"
+	StatusCompleted           SignalStatus = "COMPLETED"
+	StatusInvalidated         SignalStatus = "INVALIDATED"
+)
+
+type SignalState string
+
+const (
+	StateIdle                     SignalState = "IDLE"
+	StateExtremeDetected          SignalState = "EXTREME_DETECTED"
+	StateReversalDetected         SignalState = "REVERSAL_DETECTED"
+	StateWaitingEntryConfirmation SignalState = "WAITING_ENTRY_CONFIRMATION"
+	StateEntryConfirmed           SignalState = "ENTRY_CONFIRMED"
+	StateWaitingExitExtreme       SignalState = "WAITING_EXIT_EXTREME"
+	StateExitReversalDetected     SignalState = "EXIT_REVERSAL_DETECTED"
+	StateCompleted                SignalState = "COMPLETED"
+	StateInvalidated              SignalState = "INVALIDATED"
+)
+
+type Signal struct {
+	ID            uuid.UUID    `json:"id"`
+	Exchange      string       `json:"exchange"`
+	Symbol        string       `json:"symbol"`
+	Timeframe     string       `json:"timeframe"`
+	Sensitivity   string       `json:"sensitivity"`
+	Direction     Direction    `json:"direction"`
+	Status        SignalStatus `json:"status"`
+	State         SignalState  `json:"state"`
+	ExtremeZone   Zone         `json:"extremeZone"`
+	ExtremeValue  float64      `json:"extremeValue"`
+	ExtremeTime   time.Time    `json:"extremeTime"`
+	ExtremeCandle *Candle      `json:"extremeCandle,omitempty"`
+
+	ReversalTime   *time.Time `json:"reversalTime,omitempty"`
+	ReversalValue  *float64   `json:"reversalValue,omitempty"`
+	ReversalCandle *Candle    `json:"reversalCandle,omitempty"`
+
+	EntryTime   *time.Time `json:"entryTime,omitempty"`
+	EntryPrice  *float64   `json:"entryPrice,omitempty"`
+	EntryCandle *Candle    `json:"entryCandle,omitempty"`
+
+	ExitExtremeTime  *time.Time `json:"exitExtremeTime,omitempty"`
+	ExitExtremeValue *float64   `json:"exitExtremeValue,omitempty"`
+	ExitReversalTime *time.Time `json:"exitReversalTime,omitempty"`
+	ExitTime         *time.Time `json:"exitTime,omitempty"`
+	ExitPrice        *float64   `json:"exitPrice,omitempty"`
+	ExitCandle       *Candle    `json:"exitCandle,omitempty"`
+
+	InvalidationReason string   `json:"invalidationReason,omitempty"`
+	LastPrice          *float64 `json:"lastPrice,omitempty"`
+	UnrealizedPnL      float64  `json:"unrealizedPnl"`
+	RealizedPnL        *float64 `json:"realizedPnl,omitempty"`
+	PnLPct             *float64 `json:"pnlPct,omitempty"`
+	Quantity           *float64 `json:"quantity,omitempty"`
+	Margin             *float64 `json:"margin,omitempty"`
+	Leverage           float64  `json:"leverage"`
+	Fees               *float64 `json:"fees,omitempty"`
+	Capital            float64  `json:"capital"`
+
+	RSILength     int     `json:"rsiLength"`
+	OpenSmoothing int     `json:"openSmoothing"`
+	CTMALength    int     `json:"ctMaLength"`
+	UpperBand     float64 `json:"upperBand"`
+	UpperExtreme  float64 `json:"upperExtreme"`
+	LowerBand     float64 `json:"lowerBand"`
+	LowerExtreme  float64 `json:"lowerExtreme"`
+
+	ConfigSnapshot map[string]any `json:"configSnapshot,omitempty"`
+	ConfigHash     string         `json:"configHash,omitempty"`
+	Events         []SignalEvent  `json:"events,omitempty"`
+	CreatedAt      time.Time      `json:"createdAt"`
+	UpdatedAt      time.Time      `json:"updatedAt"`
+}
+
+func (s *Signal) IsOpen() bool {
+	switch s.Status {
+	case StatusExtremeDetected, StatusWaitingReversal, StatusWaitingConfirmation, StatusConfirmed, StatusActive:
+		return true
+	}
+	return false
+}
+
+type SignalEvent struct {
+	ID              int64          `json:"id,omitempty"`
+	SignalID        uuid.UUID      `json:"signalId"`
+	EventType       string         `json:"eventType"`
+	FromState       string         `json:"fromState,omitempty"`
+	ToState         string         `json:"toState,omitempty"`
+	CandleTime      time.Time      `json:"candleTime"`
+	Price           *float64       `json:"price,omitempty"`
+	OscillatorValue *float64       `json:"oscillatorValue,omitempty"`
+	Message         string         `json:"message,omitempty"`
+	Payload         map[string]any `json:"payload,omitempty"`
+	CreatedAt       time.Time      `json:"createdAt"`
+}
+
+type BacktestSummary struct {
+	InitialCapital float64 `json:"initialCapital"`
+	FinalCapital   float64 `json:"finalCapital"`
+	TotalPnL       float64 `json:"totalPnl"`
+	TotalReturnPct float64 `json:"totalReturnPct"`
+	TotalTrades    int     `json:"totalTrades"`
+	Wins           int     `json:"wins"`
+	Losses         int     `json:"losses"`
+	Breakeven      int     `json:"breakeven"`
+	WinRate        float64 `json:"winRate"`
+	GrossProfit    float64 `json:"grossProfit"`
+	GrossLoss      float64 `json:"grossLoss"`
+	TotalFees      float64 `json:"totalFees"`
+	MaxDrawdownPct float64 `json:"maxDrawdownPct"`
+}
+
+type Backtest struct {
+	ID               uuid.UUID        `json:"id"`
+	Status           string           `json:"status"`
+	Progress         int              `json:"progress"`
+	Exchange         string           `json:"exchange"`
+	Symbol           string           `json:"symbol"`
+	Timeframe        string           `json:"timeframe"`
+	Sensitivity      string           `json:"sensitivity"`
+	StartTime        time.Time        `json:"startTime"`
+	EndTime          time.Time        `json:"endTime"`
+	Timezone         string           `json:"timezone"`
+	InitialCapital   float64          `json:"initialCapital"`
+	Leverage         float64          `json:"leverage"`
+	FeeRate          float64          `json:"feeRate"`
+	RSILength        int              `json:"rsiLength"`
+	OpenSmoothing    int              `json:"openSmoothing"`
+	CTMALength       int              `json:"ctMaLength"`
+	ConfigSnapshot   map[string]any   `json:"configSnapshot,omitempty"`
+	Summary          *BacktestSummary `json:"summary,omitempty"`
+	Error            string           `json:"error,omitempty"`
+	CandlesProcessed int              `json:"candlesProcessed"`
+	CreatedAt        time.Time        `json:"createdAt"`
+	StartedAt        *time.Time       `json:"startedAt,omitempty"`
+	CompletedAt      *time.Time       `json:"completedAt,omitempty"`
+}
+
+type BacktestTrade struct {
+	ID             int64          `json:"id"`
+	BacktestID     uuid.UUID      `json:"backtestId"`
+	Seq            int            `json:"seq"`
+	Direction      Direction      `json:"direction"`
+	EntryPrice     float64        `json:"entryPrice"`
+	ExitPrice      float64        `json:"exitPrice"`
+	EntryTime      time.Time      `json:"entryTime"`
+	ExitTime       time.Time      `json:"exitTime"`
+	EntryCandle    map[string]any `json:"entryCandle,omitempty"`
+	ExitCandle     map[string]any `json:"exitCandle,omitempty"`
+	Quantity       float64        `json:"quantity"`
+	Margin         float64        `json:"margin"`
+	Notional       float64        `json:"notional"`
+	Leverage       float64        `json:"leverage"`
+	Fees           float64        `json:"fees"`
+	GrossPnL       float64        `json:"grossPnl"`
+	NetPnL         float64        `json:"netPnl"`
+	PnLPct         float64        `json:"pnlPct"`
+	InitialCapital float64        `json:"initialCapital"`
+	FinalCapital   float64        `json:"finalCapital"`
+	ExitReason     string         `json:"exitReason"`
+	CreatedAt      time.Time      `json:"createdAt"`
+}
+
+func CandleToMap(c *Candle) map[string]any {
+	if c == nil {
+		return nil
+	}
+	b, _ := json.Marshal(c)
+	var m map[string]any
+	_ = json.Unmarshal(b, &m)
+	return m
+}

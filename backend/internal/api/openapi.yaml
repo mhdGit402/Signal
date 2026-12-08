@@ -1,0 +1,984 @@
+openapi: 3.0.3
+info:
+  title: Signal Platform API
+  version: 1.0.0
+  description: |
+    REST and WebSocket API for the Signal algorithmic trading platform.
+
+    All timestamps are RFC 3339 UTC. Exchange identifiers are lowercase
+    (`binance`, `bybit`, `okx`). Timeframes are `1m`, `5m` and `15m`.
+
+    The WebSocket endpoint is `/ws/v1/signals` and accepts optional
+    `exchange`, `symbol` and `timeframe` query parameters. Each message is an
+    envelope with `type` (`snapshot`, `signal`, `exit_pending`, `error`),
+    `exchange`, `symbol`, `timeframe`, `data` and `timestamp`.
+servers:
+  - url: /api/v1
+paths:
+  /health:
+    get:
+      summary: Service health
+      operationId: getHealth
+      responses:
+        "200":
+          description: Healthy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+        "503":
+          description: Database unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+  /exchanges:
+    get:
+      summary: List supported exchanges
+      operationId: listExchanges
+      responses:
+        "200":
+          description: Exchange catalog
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Exchange"
+  /exchanges/{code}:
+    patch:
+      summary: Enable or disable an exchange
+      operationId: patchExchange
+      parameters:
+        - $ref: "#/components/parameters/ExchangeCode"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enabled]
+              properties:
+                enabled:
+                  type: boolean
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: string
+                  enabled:
+                    type: boolean
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /markets:
+    get:
+      summary: List configured markets
+      operationId: listMarkets
+      responses:
+        "200":
+          description: Markets
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Market"
+  /candles:
+    get:
+      summary: Fetch candles from an exchange
+      operationId: getCandles
+      parameters:
+        - $ref: "#/components/parameters/ExchangeCode"
+        - name: symbol
+          in: query
+          required: true
+          schema:
+            type: string
+            example: BTCUSDT
+        - name: timeframe
+          in: query
+          required: true
+          schema:
+            $ref: "#/components/schemas/Timeframe"
+        - name: start
+          in: query
+          schema:
+            type: string
+            format: date-time
+        - name: end
+          in: query
+          schema:
+            type: string
+            format: date-time
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Candles
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Candle"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "502":
+          description: Upstream exchange error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /algorithm/config:
+    get:
+      summary: Get the live algorithm configuration
+      operationId: getLiveConfig
+      responses:
+        "200":
+          description: Live configuration
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/LiveConfig"
+    put:
+      summary: Update the live algorithm configuration
+      operationId: putLiveConfig
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LiveConfig"
+      responses:
+        "200":
+          description: Updated live configuration
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/LiveConfig"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+  /live/status:
+    get:
+      summary: Live engine status
+      operationId: getLiveStatus
+      responses:
+        "200":
+          description: Live status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  configLoaded:
+                    type: boolean
+                  config:
+                    $ref: "#/components/schemas/LiveConfig"
+                  count:
+                    type: integer
+                  serverTime:
+                    type: string
+                    format: date-time
+                  streams:
+                    type: array
+                    items:
+                      type: object
+  /live/snapshots:
+    get:
+      summary: Current live snapshots
+      operationId: getLiveSnapshots
+      parameters:
+        - name: exchange
+          in: query
+          schema:
+            type: string
+        - name: symbol
+          in: query
+          schema:
+            type: string
+        - name: timeframe
+          in: query
+          schema:
+            $ref: "#/components/schemas/Timeframe"
+      responses:
+        "200":
+          description: Snapshots
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/LiveSnapshot"
+  /signals:
+    get:
+      summary: List persisted signals
+      operationId: listSignals
+      parameters:
+        - name: exchange
+          in: query
+          schema:
+            type: string
+        - name: symbol
+          in: query
+          schema:
+            type: string
+        - name: timeframe
+          in: query
+          schema:
+            $ref: "#/components/schemas/Timeframe"
+        - name: sensitivity
+          in: query
+          schema:
+            type: string
+            enum: [regular, high]
+        - name: direction
+          in: query
+          schema:
+            type: string
+            enum: [LONG, SHORT]
+        - name: status
+          in: query
+          description: Comma-separated status list
+          schema:
+            type: string
+        - name: from
+          in: query
+          schema:
+            type: string
+            format: date-time
+        - name: to
+          in: query
+          schema:
+            type: string
+            format: date-time
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Offset"
+      responses:
+        "200":
+          description: Signals
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Signal"
+                  total:
+                    type: integer
+                  limit:
+                    type: integer
+                  offset:
+                    type: integer
+  /signals/active:
+    get:
+      summary: List open signals
+      operationId: listActiveSignals
+      responses:
+        "200":
+          description: Active signals
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Signal"
+  /signals/{id}:
+    get:
+      summary: Get a signal and its lifecycle events
+      operationId: getSignal
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Signal
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/Signal"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /backtests/config:
+    get:
+      summary: Get the saved backtest preset
+      operationId: getBacktestPreset
+      responses:
+        "200":
+          description: Preset
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/BacktestConfig"
+    put:
+      summary: Save the backtest preset
+      operationId: putBacktestPreset
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BacktestConfig"
+      responses:
+        "200":
+          description: Saved preset
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/BacktestConfig"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+  /backtests:
+    get:
+      summary: List backtest runs
+      operationId: listBacktests
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Offset"
+      responses:
+        "200":
+          description: Backtests
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Backtest"
+                  total:
+                    type: integer
+    post:
+      summary: Start a backtest
+      operationId: createBacktest
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BacktestConfig"
+      responses:
+        "202":
+          description: Accepted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/Backtest"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "503":
+          description: Queue busy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /backtests/{id}:
+    get:
+      summary: Get a backtest run
+      operationId: getBacktest
+      parameters:
+        - $ref: "#/components/parameters/BacktestID"
+      responses:
+        "200":
+          description: Backtest
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/Backtest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    delete:
+      summary: Delete a backtest run
+      operationId: deleteBacktest
+      parameters:
+        - $ref: "#/components/parameters/BacktestID"
+      responses:
+        "204":
+          description: Deleted
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /backtests/{id}/trades:
+    get:
+      summary: List persisted backtest trades
+      operationId: listBacktestTrades
+      parameters:
+        - $ref: "#/components/parameters/BacktestID"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Offset"
+      responses:
+        "200":
+          description: Trades
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/BacktestTrade"
+                  total:
+                    type: integer
+        "404":
+          $ref: "#/components/responses/NotFound"
+components:
+  parameters:
+    ExchangeCode:
+      name: exchange
+      in: query
+      required: true
+      schema:
+        type: string
+        enum: [binance, bybit, okx]
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 500
+    Offset:
+      name: offset
+      in: query
+      schema:
+        type: integer
+        minimum: 0
+    BacktestID:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+  responses:
+    BadRequest:
+      description: Invalid request
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    NotFound:
+      description: Resource not found
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+  schemas:
+    Error:
+      type: object
+      properties:
+        error:
+          type: string
+    Timeframe:
+      type: string
+      enum: [1m, 5m, 15m]
+    Health:
+      type: object
+      properties:
+        status:
+          type: string
+        version:
+          type: string
+        database:
+          type: string
+        time:
+          type: string
+          format: date-time
+        liveStreams:
+          type: integer
+        liveConfigLoaded:
+          type: boolean
+    Exchange:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        code:
+          type: string
+        name:
+          type: string
+        enabled:
+          type: boolean
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    Market:
+      type: object
+      properties:
+        symbol:
+          type: string
+        baseAsset:
+          type: string
+        quoteAsset:
+          type: string
+        enabled:
+          type: boolean
+        exchanges:
+          type: array
+          items:
+            type: string
+    Candle:
+      type: object
+      properties:
+        exchange:
+          type: string
+        symbol:
+          type: string
+        timeframe:
+          $ref: "#/components/schemas/Timeframe"
+        openTime:
+          type: string
+          format: date-time
+        closeTime:
+          type: string
+          format: date-time
+        open:
+          type: number
+        high:
+          type: number
+        low:
+          type: number
+        close:
+          type: number
+        volume:
+          type: number
+        closed:
+          type: boolean
+    LiveConfig:
+      type: object
+      required:
+        - exchange
+        - symbol
+        - timeframes
+        - sensitivity
+        - rsiLength
+        - openSmoothing
+        - ctMaLength
+        - capital
+        - leverage
+        - feeRate
+      properties:
+        exchange:
+          type: string
+          enum: [binance, bybit, okx]
+        symbol:
+          type: string
+          example: BTCUSDT
+        timeframes:
+          type: array
+          items:
+            $ref: "#/components/schemas/Timeframe"
+        sensitivity:
+          type: string
+          enum: [regular, high]
+        rsiLength:
+          type: integer
+          minimum: 2
+          maximum: 200
+        openSmoothing:
+          type: integer
+          minimum: 1
+          maximum: 100
+        ctMaLength:
+          type: integer
+          minimum: 2
+          maximum: 500
+        ctMaType:
+          type: string
+          enum: [SMA, EMA]
+        dataMode:
+          type: string
+          enum: [candle_close]
+        upperBand:
+          type: number
+        upperExtreme:
+          type: number
+        lowerBand:
+          type: number
+        lowerExtreme:
+          type: number
+        capital:
+          type: number
+        leverage:
+          type: number
+        feeRate:
+          type: number
+        updatedAt:
+          type: string
+          format: date-time
+    Signal:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        exchange:
+          type: string
+        symbol:
+          type: string
+        timeframe:
+          $ref: "#/components/schemas/Timeframe"
+        sensitivity:
+          type: string
+        direction:
+          type: string
+          enum: [LONG, SHORT]
+        status:
+          type: string
+          enum:
+            - EXTREME_DETECTED
+            - WAITING_REVERSAL
+            - WAITING_CONFIRMATION
+            - CONFIRMED
+            - ACTIVE
+            - COMPLETED
+            - INVALIDATED
+        state:
+          type: string
+        extremeZone:
+          type: string
+          enum: [POSITIVE, NEGATIVE]
+        extremeValue:
+          type: number
+        extremeTime:
+          type: string
+          format: date-time
+        extremeCandle:
+          $ref: "#/components/schemas/Candle"
+        reversalTime:
+          type: string
+          format: date-time
+        reversalValue:
+          type: number
+        entryTime:
+          type: string
+          format: date-time
+        entryPrice:
+          type: number
+        exitTime:
+          type: string
+          format: date-time
+        exitPrice:
+          type: number
+        invalidationReason:
+          type: string
+        unrealizedPnl:
+          type: number
+        realizedPnl:
+          type: number
+        pnlPct:
+          type: number
+        quantity:
+          type: number
+        margin:
+          type: number
+        leverage:
+          type: number
+        fees:
+          type: number
+        capital:
+          type: number
+        events:
+          type: array
+          items:
+            $ref: "#/components/schemas/SignalEvent"
+    SignalEvent:
+      type: object
+      properties:
+        id:
+          type: integer
+        signalId:
+          type: string
+          format: uuid
+        eventType:
+          type: string
+        fromState:
+          type: string
+        toState:
+          type: string
+        candleTime:
+          type: string
+          format: date-time
+        price:
+          type: number
+        oscillatorValue:
+          type: number
+        message:
+          type: string
+        payload:
+          type: object
+    LiveSnapshot:
+      type: object
+      properties:
+        exchange:
+          type: string
+        symbol:
+          type: string
+        timeframe:
+          $ref: "#/components/schemas/Timeframe"
+        price:
+          type: number
+        change24hPct:
+          type: number
+        high24h:
+          type: number
+        low24h:
+          type: number
+        volume24h:
+          type: number
+        state:
+          type: string
+        direction:
+          type: string
+        current:
+          $ref: "#/components/schemas/Signal"
+        active:
+          $ref: "#/components/schemas/Signal"
+        recentSignals:
+          type: array
+          items:
+            $ref: "#/components/schemas/Signal"
+        indicators:
+          type: object
+        updatedAt:
+          type: string
+          format: date-time
+    BacktestConfig:
+      type: object
+      required:
+        - initialCapital
+        - symbol
+        - exchange
+        - sensitivity
+        - timeframe
+        - leverage
+        - feeRate
+        - ctMaLength
+        - rsiLength
+        - openSmoothing
+      properties:
+        initialCapital:
+          type: number
+          minimum: 1
+        symbol:
+          type: string
+          example: BTCUSDT
+        exchange:
+          type: string
+          enum: [binance, bybit, okx]
+        sensitivity:
+          type: string
+          enum: [regular, high]
+        timeframe:
+          $ref: "#/components/schemas/Timeframe"
+        startTime:
+          type: string
+          description: Reference start (required when creating a run)
+          example: "2025-01-01T00:00:00"
+        endTime:
+          type: string
+          description: Reference end (required when creating a run)
+          example: "2025-01-07T00:00:00"
+        timezone:
+          type: string
+          default: UTC
+        leverage:
+          type: number
+          minimum: 1
+          maximum: 125
+        feeRate:
+          type: number
+          minimum: 0
+          maximum: 0.1
+        ctMaLength:
+          type: integer
+          minimum: 2
+          maximum: 500
+        rsiLength:
+          type: integer
+          minimum: 2
+          maximum: 200
+        openSmoothing:
+          type: integer
+          minimum: 1
+          maximum: 100
+    Backtest:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [pending, running, completed, failed]
+        progress:
+          type: integer
+        exchange:
+          type: string
+        symbol:
+          type: string
+        timeframe:
+          $ref: "#/components/schemas/Timeframe"
+        sensitivity:
+          type: string
+        startTime:
+          type: string
+          format: date-time
+        endTime:
+          type: string
+          format: date-time
+        timezone:
+          type: string
+        initialCapital:
+          type: number
+        leverage:
+          type: number
+        feeRate:
+          type: number
+        rsiLength:
+          type: integer
+        openSmoothing:
+          type: integer
+        ctMaLength:
+          type: integer
+        configSnapshot:
+          type: object
+        summary:
+          $ref: "#/components/schemas/BacktestSummary"
+        error:
+          type: string
+        candlesProcessed:
+          type: integer
+        createdAt:
+          type: string
+          format: date-time
+        startedAt:
+          type: string
+          format: date-time
+        completedAt:
+          type: string
+          format: date-time
+    BacktestSummary:
+      type: object
+      properties:
+        initialCapital:
+          type: number
+        finalCapital:
+          type: number
+        totalPnl:
+          type: number
+        totalReturnPct:
+          type: number
+        totalTrades:
+          type: integer
+        wins:
+          type: integer
+        losses:
+          type: integer
+        breakeven:
+          type: integer
+        winRate:
+          type: number
+        grossProfit:
+          type: number
+        grossLoss:
+          type: number
+        totalFees:
+          type: number
+        maxDrawdownPct:
+          type: number
+    BacktestTrade:
+      type: object
+      properties:
+        id:
+          type: integer
+        backtestId:
+          type: string
+          format: uuid
+        seq:
+          type: integer
+        direction:
+          type: string
+          enum: [LONG, SHORT]
+        entryPrice:
+          type: number
+        exitPrice:
+          type: number
+        entryTime:
+          type: string
+          format: date-time
+        exitTime:
+          type: string
+          format: date-time
+        quantity:
+          type: number
+        margin:
+          type: number
+        notional:
+          type: number
+        leverage:
+          type: number
+        fees:
+          type: number
+        grossPnl:
+          type: number
+        netPnl:
+          type: number
+        pnlPct:
+          type: number
+        initialCapital:
+          type: number
+        finalCapital:
+          type: number
+        exitReason:
+          type: string

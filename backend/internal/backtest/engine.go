@@ -1,0 +1,338 @@
+package backtest
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"math"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/signal-platform/backend/internal/algorithm"
+	"github.com/signal-platform/backend/internal/domain"
+	"github.com/signal-platform/backend/internal/exchange"
+	"github.com/signal-platform/backend/internal/store"
+	"github.com/signal-platform/backend/internal/strategy"
+)
+
+type Engine struct {
+	store      *store.Store
+	registry   *exchange.Registry
+	log        *slog.Logger
+	maxCandles int
+	queue      chan uuid.UUID
+	wg         sync.WaitGroup
+}
+
+func New(st *store.Store, registry *exchange.Registry, log *slog.Logger, maxCandles int) *Engine {
+	return &Engine{
+		store:      st,
+		registry:   registry,
+		log:        log,
+		maxCandles: maxCandles,
+		queue:      make(chan uuid.UUID, 100),
+	}
+}
+
+func (e *Engine) Start(ctx context.Context, workers int) {
+	if workers < 1 {
+		workers = 1
+	}
+	for i := 0; i < workers; i++ {
+		e.wg.Add(1)
+		go func(worker int) {
+			defer e.wg.Done()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case id := <-e.queue:
+					e.runJob(ctx, id)
+				}
+			}
+		}(i)
+	}
+}
+
+func (e *Engine) Wait() { e.wg.Wait() }
+
+func (e *Engine) Enqueue(id uuid.UUID) bool {
+	select {
+	case e.queue <- id:
+		return true
+	case <-time.After(2 * time.Second):
+		return false
+	}
+}
+
+type rawTrade struct {
+	signal      *domain.Signal
+	entryPrice  float64
+	exitPrice   float64
+	entryTime   time.Time
+	exitTime    time.Time
+	entryCandle *domain.Candle
+	exitCandle  *domain.Candle
+	exitReason  string
+}
+
+func (e *Engine) runJob(ctx context.Context, id uuid.UUID) {
+	log := e.log.With("backtest_id", id)
+	defer func() {
+		if r := recover(); r != nil {
+			log.Error("backtest panic", "panic", r)
+			_ = e.store.FailBacktest(context.Background(), id, fmt.Sprintf("internal error: %v", r))
+		}
+	}()
+
+	if err := e.run(ctx, id, log); err != nil {
+		log.Error("backtest failed", "error", err)
+		_ = e.store.FailBacktest(context.Background(), id, err.Error())
+	}
+}
+
+func (e *Engine) run(ctx context.Context, id uuid.UUID, log *slog.Logger) error {
+	bt, err := e.store.GetBacktest(ctx, id)
+	if err != nil {
+		return fmt.Errorf("load backtest: %w", err)
+	}
+	if bt.Status == "completed" {
+		return nil
+	}
+	if err := e.store.StartBacktest(ctx, id); err != nil {
+		return fmt.Errorf("start backtest: %w", err)
+	}
+	_ = e.store.UpdateBacktestProgress(ctx, id, 3, 0)
+
+	algoCfg := domain.AlgoConfig{
+		Sensitivity:   bt.Sensitivity,
+		RSILength:     bt.RSILength,
+		OpenSmoothing: bt.OpenSmoothing,
+		CTMALength:    bt.CTMALength,
+		CTMAType:      "SMA",
+		UpperBand:     20,
+		UpperExtreme:  30,
+		LowerBand:     -20,
+		LowerExtreme:  -30,
+		Capital:       bt.InitialCapital,
+		Leverage:      bt.Leverage,
+		FeeRate:       bt.FeeRate,
+	}
+	if err := algoCfg.Validate(); err != nil {
+		return fmt.Errorf("invalid stored configuration: %w", err)
+	}
+
+	adapter, ok := e.registry.Get(bt.Exchange)
+	if !ok {
+		return fmt.Errorf("exchange %q is not available", bt.Exchange)
+	}
+	duration, err := domain.TimeframeDuration(bt.Timeframe)
+	if err != nil {
+		return err
+	}
+
+	warmupBars := 300
+	need := algoCfg.RSILength + algoCfg.OpenSmoothing + algoCfg.CTMALength + 100
+	if need > warmupBars {
+		warmupBars = need
+	}
+	fetchStart := bt.StartTime.Add(-time.Duration(warmupBars) * duration)
+	log = log.With("exchange", bt.Exchange, "symbol", bt.Symbol, "timeframe", bt.Timeframe,
+		"start", bt.StartTime, "end", bt.EndTime)
+
+	candles, err := exchange.FetchClosedRange(ctx, adapter, bt.Symbol, bt.Timeframe, fetchStart, bt.EndTime,
+		e.maxCandles+warmupBars+10)
+	if err != nil {
+		return fmt.Errorf("fetch historical candles: %w", err)
+	}
+	if len(candles) == 0 {
+		return fmt.Errorf("no closed candles returned for the selected period")
+	}
+	_ = e.store.UpdateBacktestProgress(ctx, id, 30, 0)
+
+	inRange := make([]domain.Candle, 0, len(candles))
+	for _, c := range candles {
+		if !c.OpenTime.Before(bt.StartTime) && !c.CloseTime.After(bt.EndTime) && c.Closed {
+			inRange = append(inRange, c)
+		}
+	}
+	if len(inRange) == 0 {
+		return fmt.Errorf("no closed candles fall inside the selected reference period")
+	}
+	if len(inRange) > e.maxCandles {
+		return fmt.Errorf("selected period contains %d candles; maximum is %d", len(inRange), e.maxCandles)
+	}
+
+	inds := strategy.NewIndicatorSet(algoCfg)
+	var snap strategy.Snapshot
+	for _, c := range candles {
+		if !c.OpenTime.Before(bt.StartTime) {
+			break
+		}
+		snap = inds.Update(c)
+	}
+
+	engine := algorithm.New(algoCfg, bt.Exchange, bt.Symbol, bt.Timeframe)
+	if snap.HARSI.Ready {
+		engine.Seed(snap.HARSI.Close, snap.HARSI.Color, snap.HARSI.Close)
+	}
+
+	var rawTrades []rawTrade
+	var open *rawTrade
+	lastInRange := inRange[len(inRange)-1]
+	lastProgress := time.Now()
+
+	for i, c := range inRange {
+		prevCurrent := engine.Current()
+		snap = inds.Update(c)
+		if snap.HARSI.Ready {
+			engine.Process(strategy.InputFrom(c, snap))
+		}
+
+		if open != nil && prevCurrent != nil && prevCurrent == open.signal && prevCurrent.ExitTime != nil && prevCurrent.ExitPrice != nil {
+			open.exitPrice = *prevCurrent.ExitPrice
+			open.exitTime = *prevCurrent.ExitTime
+			open.exitCandle = prevCurrent.ExitCandle
+			open.exitReason = "EXIT_SIGNAL"
+			rawTrades = append(rawTrades, *open)
+			open = nil
+		}
+		if open == nil {
+			if cur := engine.Current(); cur != nil && cur.EntryTime != nil && cur.EntryPrice != nil {
+				open = &rawTrade{
+					signal:      cur,
+					entryPrice:  *cur.EntryPrice,
+					entryTime:   *cur.EntryTime,
+					entryCandle: cur.EntryCandle,
+				}
+			}
+		}
+
+		if time.Since(lastProgress) > 1500*time.Millisecond || i == len(inRange)-1 {
+			progress := 30 + int(float64(i+1)/float64(len(inRange))*65)
+			_ = e.store.UpdateBacktestProgress(ctx, id, progress, i+1)
+			lastProgress = time.Now()
+		}
+	}
+
+	if open != nil {
+		copyCandle := lastInRange
+		open.exitPrice = lastInRange.Close
+		open.exitTime = lastInRange.OpenTime
+		open.exitCandle = &copyCandle
+		open.exitReason = "END_OF_PERIOD"
+		rawTrades = append(rawTrades, *open)
+	}
+
+	trades, summary := buildResults(rawTrades, bt)
+	if err := e.store.CompleteBacktest(ctx, id, summary, trades, len(inRange)); err != nil {
+		return fmt.Errorf("persist backtest results: %w", err)
+	}
+	log.Info("backtest completed", "trades", summary.TotalTrades, "final_capital", summary.FinalCapital,
+		"return_pct", summary.TotalReturnPct, "candles", len(inRange))
+	return nil
+}
+
+func buildResults(raw []rawTrade, bt domain.Backtest) ([]domain.BacktestTrade, domain.BacktestSummary) {
+	capital := bt.InitialCapital
+	trades := make([]domain.BacktestTrade, 0, len(raw))
+	summary := domain.BacktestSummary{InitialCapital: bt.InitialCapital}
+	peak := bt.InitialCapital
+
+	for i, rt := range raw {
+		if capital <= 0.0000001 {
+			break
+		}
+		if rt.entryPrice <= 0 || rt.exitPrice <= 0 {
+			continue
+		}
+		direction := rt.signal.Direction
+		margin := capital
+		notional := margin * bt.Leverage
+		quantity := notional / rt.entryPrice
+		entryNotional := quantity * rt.entryPrice
+		exitNotional := quantity * rt.exitPrice
+		fees := (entryNotional + exitNotional) * bt.FeeRate
+		gross := direction.Sign() * (rt.exitPrice - rt.entryPrice) * quantity
+		net := gross - fees
+		if net < -capital {
+			net = -capital
+		}
+		finalCapital := capital + net
+		if finalCapital < 0 {
+			finalCapital = 0
+		}
+		pnlPct := 0.0
+		if capital > 0 {
+			pnlPct = net / capital * 100
+		}
+
+		trade := domain.BacktestTrade{
+			BacktestID:     bt.ID,
+			Seq:            len(trades) + 1,
+			Direction:      direction,
+			EntryPrice:     rt.entryPrice,
+			ExitPrice:      rt.exitPrice,
+			EntryTime:      rt.entryTime,
+			ExitTime:       rt.exitTime,
+			EntryCandle:    domain.CandleToMap(rt.entryCandle),
+			ExitCandle:     domain.CandleToMap(rt.exitCandle),
+			Quantity:       quantity,
+			Margin:         margin,
+			Notional:       notional,
+			Leverage:       bt.Leverage,
+			Fees:           fees,
+			GrossPnL:       gross,
+			NetPnL:         net,
+			PnLPct:         pnlPct,
+			InitialCapital: capital,
+			FinalCapital:   finalCapital,
+			ExitReason:     rt.exitReason,
+			CreatedAt:      time.Now().UTC(),
+		}
+		trades = append(trades, trade)
+
+		summary.TotalFees += fees
+		if gross >= 0 {
+			summary.GrossProfit += gross
+		} else {
+			summary.GrossLoss += gross
+		}
+		if net > 0 {
+			summary.Wins++
+		} else if net < 0 {
+			summary.Losses++
+		} else {
+			summary.Breakeven++
+		}
+
+		capital = finalCapital
+		if capital > peak {
+			peak = capital
+		}
+		dd := 0.0
+		if peak > 0 {
+			dd = (peak - capital) / peak * 100
+		}
+		if dd > summary.MaxDrawdownPct {
+			summary.MaxDrawdownPct = dd
+		}
+		_ = i
+	}
+
+	summary.TotalTrades = len(trades)
+	summary.FinalCapital = capital
+	summary.TotalPnL = capital - bt.InitialCapital
+	if bt.InitialCapital > 0 {
+		summary.TotalReturnPct = summary.TotalPnL / bt.InitialCapital * 100
+	}
+	if summary.TotalTrades > 0 {
+		summary.WinRate = float64(summary.Wins) / float64(summary.TotalTrades) * 100
+	}
+	if math.IsNaN(summary.TotalReturnPct) {
+		summary.TotalReturnPct = 0
+	}
+	return trades, summary
+}
