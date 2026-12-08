@@ -8,7 +8,9 @@
 -- their own, an active trade never stops the opposite direction from being
 -- detected, and a restart continues a developing setup instead of forgetting it.
 --
--- All columns are additive; no existing row is modified.
+-- All columns are additive, no existing row is modified. Comments stay on their
+-- own lines and never contain a semicolon: the migration runner splits files on
+-- semicolons.
 
 CREATE TABLE IF NOT EXISTS setups (
 	id UUID PRIMARY KEY,
@@ -21,8 +23,6 @@ CREATE TABLE IF NOT EXISTS setups (
 	exit_sensitivity TEXT,
 	created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
 	updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-	-- Latched conditions. Each timestamp/value pair is written once, when the
-	-- condition first becomes true, and is never recomputed.
 	extreme_time TIMESTAMPTZ,
 	extreme_zone TEXT,
 	extreme_value DOUBLE PRECISION,
@@ -33,18 +33,16 @@ CREATE TABLE IF NOT EXISTS setups (
 	ema_price DOUBLE PRECISION,
 	ema_value DOUBLE PRECISION,
 	calculation_mode TEXT,
-	-- The signal this setup produced. At most one signal per setup.
 	signal_id UUID,
 	invalidation_reason TEXT,
 	source_event_time TIMESTAMPTZ,
 	session_id TEXT
 );
 
--- Developing setups are read on every restart; terminal ones are history.
 CREATE INDEX IF NOT EXISTS idx_setups_open ON setups (exchange, symbol, timeframe, state);
+
 CREATE INDEX IF NOT EXISTS idx_setups_signal ON setups (signal_id);
 
--- The signal keeps a link back to the setup that produced it.
 ALTER TABLE signals
 	ADD COLUMN IF NOT EXISTS setup_id UUID,
 	ADD COLUMN IF NOT EXISTS opened_while_active BOOLEAN NOT NULL DEFAULT FALSE;
