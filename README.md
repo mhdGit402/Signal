@@ -48,13 +48,52 @@ docker compose down -v       # also delete persisted data
 ## What you get
 
 - **Live dashboard** — continuous exchange WebSocket prices, canonical latest price shared by every panel, current HARSI/CT state, engine state machine, trade plan, unrealised P&L, live event feed, provisional exit alerts and open setups across all streams.
+- **Forward-only generation** — historical candles only warm the indicators (RSI, Heikin Ashi, moving averages, CT Volume). An explicit, persisted signal-generation boundary is drawn once the market sync and warm-up succeed, and signals are produced only from market events after it. Restarts recover the open trade and rebuild indicators without regenerating or duplicating anything.
 - **Real-time evaluation** — closed candles drive entries/exits; with `extreme` exit sensitivity the engine also checks the live price intrabar so a confirmed opposite-extreme exit is recorded once, immediately.
-- **Signal history** — server-side filters (exchange, symbol from the pair registry, timeframe, entry sensitivity, exit sensitivity, direction, status, date range), a filtered summary computed from the exact same predicate, full pagination, and a detail page with every lifecycle event, candle snapshot and config hash.
+- **Signal history** — server-side filters (scope, exchange, symbol from the pair registry, timeframe, entry sensitivity, exit sensitivity, direction, status, date range), a filtered summary computed from the exact same predicate, full pagination, and a detail page with every lifecycle event, candle snapshot and config hash. The default scope is `forward`, so pre-policy rows are preserved and auditable but never mixed into live-generated history.
 - **Backtesting** — exchange-native history with warm-up, strict no-lookahead replay, **compound or independent capital**, separate entry/exit sensitivity, fees, leverage, equity curve, drawdown, persisted trades and a saved preset.
 - **Application-wide refresh** — one manual refresh runs a single backend cycle shared by all sections; concurrent callers share the in-flight cycle and every stream in the report carries the same update id.
 - **Responsive UI** — fixed desktop sidebar and mobile bottom navigation, accessible refresh controls, a matching favicon and a local/UTC timestamp display toggle that never changes stored data.
 - **Settings** — live-only configuration (separate from the backtest preset), exchange enable/disable, engine/stream health.
 - **Docs** — in-app strategy documentation plus `docs/` in the repository.
+
+---
+
+## Forward-only startup
+
+Startup follows a fixed sequence, and no signal can be produced before it
+finishes:
+
+1. Load the live config and initialize the stream manager.
+2. Open the exchange WebSocket connections.
+3. Fetch historical closed candles and synchronize the latest confirmed candle
+   and current price.
+4. Warm the indicators with up to `WARMUP_CANDLES` closed candles — RSI, Heikin
+   Ashi, moving averages, CT Volume and every rolling calculation. These candles
+   are **never** passed through the signal state machine.
+5. Draw the signal-generation boundary (`ready time − SIGNAL_BOUNDARY_SKEW`,
+   default 2 s) and persist the session: session id, initialization timestamp,
+   signal start timestamp, last processed candle per symbol/timeframe, and
+   readiness.
+6. Mark the engine ready and evaluate only later market events.
+
+A closed candle is evaluated only when it closes at or after the boundary, so
+the candle that was already in progress during startup is not signalled. Intrabar
+events (Extreme Exit Sensitivity) are only considered after the boundary and each
+is applied once.
+
+On a restart the engine rebuilds indicator state from history, adopts the
+persisted open trade with its lifecycle intact, and resumes from a new boundary:
+the same signal, entry or exit is never recorded twice, and an active trade is
+never discarded.
+
+`GET /api/v1/live/session` reports the boundary, the phase and first eligible
+candle of every stream, and any recovered trade. Signals carry
+`generationMode: "forward"` with their `sessionId`; rows recorded before this
+policy are marked `legacy` and stay available through `scope=legacy`.
+
+See [`docs/FORWARD_ONLY.md`](docs/FORWARD_ONLY.md) for the exact sequence, the
+boundary rules, recovery behaviour and the tests that lock them in.
 
 ---
 
@@ -152,6 +191,9 @@ Live and backtest configurations are intentionally **separate**:
 | Leverage | `1` | 1–125 |
 | Fee rate | `0.001` | 0.1% per side |
 | Data mode | `candle_close` | Only closed candles drive decisions |
+| Warm-up candles | `600` | `WARMUP_CANDLES` (min 50); indicator initialization only, never signalled |
+| Boundary skew | `2s` | `SIGNAL_BOUNDARY_SKEW`; tolerates exchange clock skew at the boundary |
+| Initial sync timeout | `45s` | `INITIAL_SYNC_TIMEOUT`; a stream that misses it reports `failed` instead of signalling |
 | Time display | device local | Local/UTC toggle is display-only; storage and transport stay UTC |
 
 Exchange endpoints can be overridden with `BINANCE_BASE_URL`, `BYBIT_BASE_URL`, `OKX_BASE_URL`.

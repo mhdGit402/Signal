@@ -25,6 +25,22 @@ type IndicatorSnapshot struct {
 	VolumeAboveMA bool    `json:"volumeAboveMa"`
 }
 
+// ForwardOnlyInfo tells the UI which session owns a stream and from which
+// boundary new signals may be generated. It makes the forward-only policy
+// visible instead of implicit.
+type ForwardOnlyInfo struct {
+	SessionID               string     `json:"sessionId"`
+	GenerationMode          string     `json:"generationMode"`
+	Ready                   bool       `json:"ready"`
+	Phase                   string     `json:"phase"`
+	ReadyAt                 *time.Time `json:"readyAt,omitempty"`
+	SignalFrom              *time.Time `json:"signalStartAt,omitempty"`
+	FirstEligibleCandleOpen *time.Time `json:"firstEligibleCandleOpen,omitempty"`
+	WarmupCandles           int        `json:"warmupCandles"`
+	AwaitingFirstCandle     bool       `json:"awaitingFirstCandle"`
+	RecoveredSignalID       string     `json:"recoveredSignalId,omitempty"`
+}
+
 type ExitPending struct {
 	Since         time.Time `json:"since"`
 	Price         float64   `json:"price"`
@@ -55,6 +71,7 @@ type Snapshot struct {
 	Active           *domain.Signal             `json:"active,omitempty"`
 	RecentSignals    []domain.Signal            `json:"recentSignals"`
 	ExitPending      *ExitPending               `json:"exitPending,omitempty"`
+	ForwardOnly      *ForwardOnlyInfo           `json:"forwardOnly,omitempty"`
 	Error            string                     `json:"error,omitempty"`
 	UpdatedAt        time.Time                  `json:"updatedAt"`
 }

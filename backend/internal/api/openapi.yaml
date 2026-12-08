@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Signal Platform API
-  version: 1.2.0
+  version: 1.3.0
   description: |
     REST and WebSocket API for the Signal algorithmic trading platform.
 
@@ -288,11 +288,89 @@ paths:
                       serverTime:
                         type: string
                         format: date-time
+  /live/session:
+    get:
+      summary: Forward-only engine session and per-stream readiness
+      operationId: getLiveSession
+      description: |
+        Reports the application session id, when the engine initialized, the
+        signal-generation start boundary, and for every stream the readiness
+        state, the number of warm-up candles, the first eligible candle and any
+        recovered active trade. No signal may be generated from an event before
+        the boundary.
+      responses:
+        "200":
+          description: Session state
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/EngineSession"
+  /signals/history:
+    get:
+      summary: Signal history composition and session audit
+      operationId: getSignalHistoryInfo
+      description: |
+        Counts forward-only and legacy rows and lists recent engine sessions, so
+        the UI can explain what the history scope contains.
+      responses:
+        "200":
+          description: History composition
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      scope:
+                        type: string
+                      defaultScope:
+                        type: string
+                      generationMode:
+                        type: string
+                      forwardSignals:
+                        type: integer
+                      legacySignals:
+                        type: integer
+                      totalSignals:
+                        type: integer
+                      session:
+                        $ref: "#/components/schemas/EngineSession"
+                      recentSessions:
+                        type: array
+                        items:
+                          type: object
+                      serverTime:
+                        type: string
+                        format: date-time
   /signals:
     get:
       summary: List persisted signals
       operationId: listSignals
+      description: |
+        Returns signal history. By default only forward-only signals generated
+        by this application after its signal-generation boundary are returned
+        (`scope=forward`). Rows recorded before the forward-only policy are
+        preserved but never mixed into the default history.
       parameters:
+        - name: scope
+          in: query
+          description: |
+            `forward` (default) — signals generated after the session boundary;
+            `all` — every stored signal; `legacy` — only pre-policy rows;
+            `session` — rows of one session (see `sessionId`).
+          schema:
+            type: string
+            enum: [forward, all, legacy, session]
+        - name: sessionId
+          in: query
+          description: Application session id, used with `scope=session`.
+          schema:
+            type: string
         - name: exchange
           in: query
           schema:
@@ -370,8 +448,19 @@ paths:
       description: |
         Uses exactly the same optional predicate as `/signals`. Open signals
         count as signals and confirmed entries but are excluded from
-        completed-trade metrics. One-sided date bounds are allowed.
+        completed-trade metrics. One-sided date bounds are allowed. The same
+        `scope`/`sessionId` parameters apply, so summary figures always match
+        the table they describe.
       parameters:
+        - name: scope
+          in: query
+          schema:
+            type: string
+            enum: [forward, all, legacy, session]
+        - name: sessionId
+          in: query
+          schema:
+            type: string
         - name: exchange
           in: query
           schema:
@@ -793,6 +882,21 @@ components:
     Signal:
       type: object
       properties:
+        sessionId:
+          type: string
+          description: Application session that generated this signal.
+        generationMode:
+          type: string
+          enum: [forward, legacy]
+          description: forward = generated after the signal-generation boundary.
+        generatedAt:
+          type: string
+          format: date-time
+          description: UTC moment the signal was emitted.
+        sourceEventTime:
+          type: string
+          format: date-time
+          description: Market event (candle close or live price) that triggered it.
         id:
           type: string
           format: uuid
@@ -1043,6 +1147,82 @@ components:
                 format: date-time
               error:
                 type: string
+    EngineSession:
+      type: object
+      description: Forward-only engine session and per-stream startup state.
+      properties:
+        sessionId:
+          type: string
+        startedAt:
+          type: string
+          format: date-time
+        readyAt:
+          type: string
+          format: date-time
+        signalStartAt:
+          type: string
+          format: date-time
+          description: Boundary before which no signal may be generated.
+        status:
+          type: string
+          enum: [initializing, syncing, ready, degraded, stopped]
+        mode:
+          type: string
+          enum: [forward]
+        boundarySkew:
+          type: string
+        warmupCandles:
+          type: integer
+        recovered:
+          type: boolean
+        count:
+          type: integer
+        readyCount:
+          type: integer
+        serverTime:
+          type: string
+          format: date-time
+        streams:
+          type: array
+          items:
+            type: object
+            properties:
+              exchange:
+                type: string
+              symbol:
+                type: string
+              timeframe:
+                type: string
+              phase:
+                type: string
+                enum: [connecting, synchronizing, initializing, ready, failed]
+              ready:
+                type: boolean
+              sessionId:
+                type: string
+              readyAt:
+                type: string
+                format: date-time
+              signalStartAt:
+                type: string
+                format: date-time
+              firstEligibleCandleOpen:
+                type: string
+                format: date-time
+              lastProcessedCandleOpen:
+                type: string
+                format: date-time
+              warmupCandles:
+                type: integer
+              recoveredSignalId:
+                type: string
+              awaitingFirstCandle:
+                type: boolean
+              error:
+                type: string
+              updatedAt:
+                type: string
+                format: date-time
     SignalSummary:
       type: object
       description: |

@@ -22,7 +22,9 @@ const signalColumns = `id, exchange_code, symbol, timeframe, entry_sensitivity, 
 	COALESCE(exit_reason,''), COALESCE(invalidation_reason,''),
 	last_price, unrealized_pnl, realized_pnl, pnl_pct, quantity, margin, leverage, fees, capital,
 	rsi_length, open_smoothing, ct_ma_length, upper_band, upper_extreme, lower_band, lower_extreme,
-	COALESCE(config_snapshot,'{}'::jsonb), config_hash, created_at, updated_at`
+	COALESCE(config_snapshot,'{}'::jsonb), config_hash,
+	COALESCE(session_id,''), COALESCE(generation_mode,''), generated_at, source_event_time,
+	created_at, updated_at`
 
 func decodeCandle(raw []byte) *domain.Candle {
 	if len(raw) == 0 || string(raw) == "null" {
@@ -64,7 +66,9 @@ func scanSignal(row interface{ Scan(...any) error }) (domain.Signal, error) {
 		&s.ExitReason, &s.InvalidationReason, &s.LastPrice, &s.UnrealizedPnL, &s.RealizedPnL, &s.PnLPct,
 		&s.Quantity, &s.Margin, &s.Leverage, &s.Fees, &s.Capital,
 		&s.RSILength, &s.OpenSmoothing, &s.CTMALength, &s.UpperBand, &s.UpperExtreme, &s.LowerBand, &s.LowerExtreme,
-		&cfgRaw, &s.ConfigHash, &s.CreatedAt, &s.UpdatedAt,
+		&cfgRaw, &s.ConfigHash,
+		&s.SessionID, &s.GenerationMode, &s.GeneratedAt, &s.SourceEventTime,
+		&s.CreatedAt, &s.UpdatedAt,
 	); err != nil {
 		return s, err
 	}
@@ -95,10 +99,12 @@ func (s *Store) UpsertSignal(ctx context.Context, sig *domain.Signal, events []d
 			entry_time, entry_price, entry_candle, exit_extreme_time, exit_extreme_value, exit_reversal_time,
 			exit_time, exit_price, exit_candle, exit_reason, invalidation_reason, last_price, unrealized_pnl, realized_pnl,
 			pnl_pct, quantity, margin, leverage, fees, capital, rsi_length, open_smoothing, ct_ma_length,
-			upper_band, upper_extreme, lower_band, lower_extreme, config_snapshot, config_hash
+			upper_band, upper_extreme, lower_band, lower_extreme, config_snapshot, config_hash,
+			session_id, generation_mode, generated_at, source_event_time
 		) VALUES (
 			$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,
-			$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42,$43,$44::jsonb,$45
+			$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42,$43,$44::jsonb,$45,
+			$46,$47,$48,$49
 		)
 		ON CONFLICT (exchange_code, symbol, timeframe, direction, extreme_time, config_hash) DO UPDATE SET
 			entry_sensitivity=EXCLUDED.entry_sensitivity, exit_sensitivity=EXCLUDED.exit_sensitivity,
@@ -116,7 +122,14 @@ func (s *Store) UpsertSignal(ctx context.Context, sig *domain.Signal, events []d
 			rsi_length=EXCLUDED.rsi_length, open_smoothing=EXCLUDED.open_smoothing, ct_ma_length=EXCLUDED.ct_ma_length,
 			upper_band=EXCLUDED.upper_band, upper_extreme=EXCLUDED.upper_extreme,
 			lower_band=EXCLUDED.lower_band, lower_extreme=EXCLUDED.lower_extreme,
-			config_snapshot=EXCLUDED.config_snapshot, updated_at=NOW()
+			config_snapshot=EXCLUDED.config_snapshot, updated_at=NOW(),
+			-- Provenance is written once: a row keeps the session, mode and event that
+			-- first produced it, so recovery and later lifecycle updates can never
+			-- relabel an existing signal or turn a legacy row into a forward one.
+			session_id=COALESCE(signals.session_id, EXCLUDED.session_id),
+			generation_mode=COALESCE(signals.generation_mode, EXCLUDED.generation_mode),
+			generated_at=COALESCE(signals.generated_at, EXCLUDED.generated_at),
+			source_event_time=COALESCE(signals.source_event_time, EXCLUDED.source_event_time)
 		RETURNING id`,
 		sig.ID, sig.Exchange, sig.Symbol, sig.Timeframe, sig.EntrySensitivity, sig.ExitSensitivity,
 		sig.Direction, sig.Status, sig.State, sig.ExtremeZone,
@@ -126,7 +139,8 @@ func (s *Store) UpsertSignal(ctx context.Context, sig *domain.Signal, events []d
 		nullIfEmpty(sig.InvalidationReason), sig.LastPrice, sig.UnrealizedPnL,
 		sig.RealizedPnL, sig.PnLPct, sig.Quantity, sig.Margin, sig.Leverage, sig.Fees, sig.Capital,
 		sig.RSILength, sig.OpenSmoothing, sig.CTMALength, sig.UpperBand, sig.UpperExtreme, sig.LowerBand, sig.LowerExtreme,
-		string(cfgRaw), sig.ConfigHash).Scan(&id)
+		string(cfgRaw), sig.ConfigHash,
+		nullIfEmpty(sig.SessionID), nullIfEmpty(sig.GenerationMode), sig.GeneratedAt, sig.SourceEventTime).Scan(&id)
 	if err != nil {
 		return uuid.Nil, err
 	}
@@ -169,8 +183,33 @@ type SignalFilter struct {
 	Statuses         []string
 	From             *time.Time
 	To               *time.Time
-	Limit            int
-	Offset           int
+	// Scope selects which generation history is returned. Empty means
+	// SignalHistoryScopeForward: genuine forward-only signals from the running
+	// session. See ScopeWhere for the full semantics.
+	Scope     string
+	SessionID string
+	Limit     int
+	Offset    int
+}
+
+// ScopeWhere returns the SQL predicate (and its arguments) for a history scope.
+// It is exported for tests and for callers that need the exact same predicate.
+func ScopeWhere(scope, sessionID string) (string, []any) {
+	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "", domain.SignalHistoryScopeForward:
+		return "generation_mode = $1", []any{domain.GenerationModeForward}
+	case domain.SignalHistoryScopeAll:
+		return "1=1", nil
+	case domain.SignalHistoryScopeLegacy:
+		return "(generation_mode IS NULL OR generation_mode = $1)", []any{domain.GenerationModeLegacy}
+	case "session":
+		if strings.TrimSpace(sessionID) == "" {
+			// A session scope without a session cannot match anything.
+			return "1=0", nil
+		}
+		return "session_id = $1", []any{sessionID}
+	}
+	return "1=0", nil
 }
 
 func buildSignalWhere(f SignalFilter) (string, []any) {
@@ -179,6 +218,14 @@ func buildSignalWhere(f SignalFilter) (string, []any) {
 	add := func(clause string, value any) {
 		args = append(args, value)
 		clauses = append(clauses, fmt.Sprintf(clause, len(args)))
+	}
+	scopeClause, scopeArgs := ScopeWhere(f.Scope, f.SessionID)
+	if scopeClause != "1=1" && scopeClause != "1=0" {
+		// Re-number the scope placeholder to follow whatever came before.
+		args = append(args, scopeArgs...)
+		clauses = append(clauses, strings.Replace(scopeClause, "$1", fmt.Sprintf("$%d", len(args)), 1))
+	} else if scopeClause == "1=0" {
+		clauses = append(clauses, "1=0")
 	}
 	if f.Exchange != "" {
 		add("exchange_code = $%d", f.Exchange)
@@ -299,6 +346,29 @@ func (s *Store) CountSignals(ctx context.Context) (int, error) {
 	var n int
 	err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM signals`).Scan(&n)
 	return n, err
+}
+
+// CountSignalsByMode reports how many rows belong to each generation mode. Used
+// to describe history composition without loading any rows.
+func (s *Store) CountSignalsByMode(ctx context.Context) (map[string]int, error) {
+	rows, err := s.pool.Query(ctx, `SELECT COALESCE(generation_mode,''), COUNT(*) FROM signals GROUP BY 1`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var mode string
+		var n int
+		if err := rows.Scan(&mode, &n); err != nil {
+			return nil, err
+		}
+		if mode == "" {
+			mode = domain.GenerationModeLegacy
+		}
+		out[mode] += n
+	}
+	return out, rows.Err()
 }
 
 // SymbolEnabled reports whether a symbol is part of the configured trading

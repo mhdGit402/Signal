@@ -4,6 +4,73 @@ All notable changes to Signal are documented here. Versions follow a simple
 `MAJOR.MINOR.PATCH` scheme; this project is pre-1.0 semantically but uses the
 version as a deployment/contract marker.
 
+## 1.3.0 — Forward-only signal generation
+
+Startup no longer replays history through the strategy. Historical candles are
+used only to warm the indicators; signals are generated exclusively from market
+events that occur after an explicit, persisted boundary. Existing signal rows
+are preserved.
+
+### Added
+
+- **Explicit signal-generation boundary.** After the initial market sync and
+  indicator warm-up succeed, the engine stores an application session id, the
+  engine initialization timestamp, the signal-generation start timestamp, the
+  last processed candle per symbol and timeframe, and readiness status in the
+  new `engine_sessions` table. `GET /live/session` reports it, including the
+  first eligible candle for each stream.
+- **Warm-up without signals.** Up to `WARMUP_CANDLES` (default 600) closed
+  candles initialize RSI, Heikin Ashi, moving averages, CT Volume and other
+  rolling state. They never enter the signal state machine, so a restart cannot
+  fabricate historical setups.
+- **Candle-close gating.** A closed candle is only evaluated when its close time
+  is at or after the boundary (minus `SIGNAL_BOUNDARY_SKEW`, default `2s`, to
+  absorb exchange clock skew). The candle that was already in progress during
+  startup is not signalled unless it is still forming at readiness.
+- **Intrabar gating.** Live price events (Extreme Exit Sensitivity) are only
+  considered after the boundary, and each event applies at most once.
+- **Restart recovery.** On restart the engine rebuilds indicator state from
+  history, adopts the persisted open trade with `algorithm.Engine.Restore`, and
+  resumes evaluation from a new boundary. No signal, entry or exit is
+  duplicated, and an active trade is never discarded.
+- **Signal provenance.** `signals` gained `session_id`, `generation_mode`
+  (`forward`/`legacy`), `generated_at` and `source_event_time`, written once and
+  never relabelled by later runs.
+- **History scopes.** `GET /signals` and `GET /signals/summary` accept
+  `scope=forward|all|legacy|session` plus `sessionId`. `forward` is the default,
+  so the Signal History page shows only genuinely generated signals;
+  `GET /signals/history` returns the composition counts and recent sessions.
+- **UI**: a forward-only banner and scope selector on Signal History, an origin
+  column distinguishing forward rows from pre-policy rows, a session badge on
+  Live Signals, and a Forward-only card plus per-stream readiness on Settings.
+
+### Changed
+
+- The stream manager initializes each stream in a defined order (sync →
+  warm-up → boundary → ready → evaluate) and reports the phase per stream.
+- `Signal History` subtitles and empty states describe forward-only semantics.
+
+### Migration
+
+`backend/internal/db/migrations/003_forward_only.sql` runs automatically on
+start. It is idempotent:
+
+- Adds `session_id`, `generation_mode`, `generated_at` and `source_event_time`
+  to `signals`, backfills `generation_mode = 'legacy'` for existing rows and
+  leaves their `session_id` empty, so they can never be mistaken for
+  forward-generated signals.
+- Creates `engine_sessions` with indexes on start time and status.
+- Deletes and overwrites nothing. Pre-policy rows remain visible through
+  `scope=legacy` and `scope=all`.
+
+### Compatibility
+
+- The REST API remains under `/api/v1`.
+- Callers that do not pass `scope` now receive forward-only rows by default.
+  Pass `scope=all` to reproduce the previous behaviour.
+- Backtests are unaffected: an engine without a boundary behaves exactly as
+  before.
+
 ## 1.2.0 — Zero-day update
 
 An in-place upgrade of the V1 platform. Existing databases and signals are

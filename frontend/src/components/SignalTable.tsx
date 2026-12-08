@@ -45,6 +45,7 @@ export function SignalTable({
             <th className="px-4 py-2.5 font-semibold">Entry</th>
             <th className="px-4 py-2.5 font-semibold">Exit</th>
             <th className="px-4 py-2.5 text-right font-semibold">PnL</th>
+            <th className="px-4 py-2.5 font-semibold">Origin</th>
             <th className="px-4 py-2.5 text-right font-semibold">Updated</th>
           </tr>
         </thead>
@@ -110,6 +111,21 @@ export function SignalTable({
                         <div className="text-[10px] text-slate-500">{fmtPct(signal.pnlPct)}</div>
                       )}
                     </>
+                  )}
+                </td>
+                <td className="px-4 py-3">
+                  {signal.generationMode === 'legacy' ? (
+                    <Badge tone="warn">pre-policy</Badge>
+                  ) : signal.generationMode === 'forward' ? (
+                    <span
+                      className="font-mono text-[10px] text-slate-500"
+                      title={signal.generatedAt ? `generated ${fmtDateTime(signal.generatedAt)}` : undefined}
+                    >
+                      forward
+                      {signal.sessionId && <div className="text-slate-600">#{signal.sessionId.slice(0, 8)}</div>}
+                    </span>
+                  ) : (
+                    <span className="text-[10px] text-slate-600">—</span>
                   )}
                 </td>
                 <td className="px-4 py-3 text-right text-[11px] text-slate-500" title={fmtDateTime(signal.updatedAt)}>

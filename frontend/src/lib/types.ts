@@ -100,6 +100,14 @@ export interface Signal {
   lowerExtreme: number
   configSnapshot?: Record<string, unknown>
   configHash?: string
+  /** Application session that generated this signal (absent on legacy rows). */
+  sessionId?: string
+  /** `forward` = generated after the signal-generation boundary; `legacy` = recorded before it. */
+  generationMode?: GenerationMode
+  /** UTC moment the signal was emitted. */
+  generatedAt?: string
+  /** Market event (candle close or live price) that triggered it. */
+  sourceEventTime?: string
   events?: SignalEvent[]
   createdAt: string
   updatedAt: string
@@ -218,6 +226,57 @@ export interface Market {
   exchanges: string[]
 }
 
+export type GenerationMode = 'forward' | 'legacy'
+
+/** History scope: `forward` is the default and never includes legacy rows. */
+export type SignalScope = 'forward' | 'all' | 'legacy' | 'session'
+
+export interface StreamPhase {
+  exchange: string
+  symbol: string
+  timeframe: Timeframe
+  phase: 'connecting' | 'synchronizing' | 'initializing' | 'ready' | 'failed'
+  ready: boolean
+  sessionId: string
+  readyAt?: string
+  signalStartAt?: string
+  firstEligibleCandleOpen?: string
+  lastProcessedCandleOpen?: string
+  warmupCandles: number
+  recoveredSignalId?: string
+  awaitingFirstCandle: boolean
+  error?: string
+  updatedAt?: string
+}
+
+export interface EngineSession {
+  sessionId: string
+  startedAt: string
+  readyAt?: string
+  signalStartAt?: string
+  status: 'initializing' | 'syncing' | 'ready' | 'degraded' | 'stopped'
+  mode: GenerationMode
+  boundarySkew?: string
+  warmupCandles: number
+  recovered: boolean
+  count: number
+  readyCount: number
+  serverTime: string
+  streams: StreamPhase[]
+}
+
+export interface SignalHistoryInfo {
+  scope: SignalScope
+  defaultScope: SignalScope
+  generationMode: GenerationMode
+  forwardSignals: number
+  legacySignals: number
+  totalSignals: number
+  session: EngineSession
+  recentSessions: Array<Record<string, unknown>>
+  serverTime: string
+}
+
 export interface LiveStatus {
   configLoaded: boolean
   config: LiveConfig
@@ -236,6 +295,8 @@ export interface LiveStatus {
     marketTime?: string
     connectionStatus?: string
     source?: string
+    /** Forward-only boundary state for this stream, when the engine reports it. */
+    forwardOnly?: StreamPhase
   }>
   count: number
   serverTime: string

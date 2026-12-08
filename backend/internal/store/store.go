@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -373,4 +374,181 @@ func pgxTx(ctx context.Context, pool *pgxpool.Pool, fn func(pgx.Tx) error) error
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// EngineSession records one application process' forward-only startup: when it
+// began, when the engine became ready to evaluate market events, and the
+// boundary signals may be generated from. Only the newest row is active; older
+// rows are kept as an audit trail of restarts.
+type EngineSession struct {
+	SessionID   string         `json:"sessionId"`
+	StartedAt   time.Time      `json:"startedAt"`
+	ReadyAt     *time.Time     `json:"readyAt,omitempty"`
+	SignalStart *time.Time     `json:"signalStartAt,omitempty"`
+	Status      string         `json:"status"`
+	StreamTotal int            `json:"streamTotal"`
+	StreamReady int            `json:"streamReady"`
+	ConfigHash  string         `json:"configHash"`
+	Version     string         `json:"version"`
+	Detail      map[string]any `json:"detail,omitempty"`
+	UpdatedAt   time.Time      `json:"updatedAt"`
+}
+
+const engineSessionColumns = `session_id, started_at, ready_at, signal_start_at, status,
+	stream_total, stream_ready, config_hash, version, COALESCE(detail,'{}'::jsonb), updated_at`
+
+func scanEngineSession(row interface{ Scan(...any) error }) (EngineSession, error) {
+	var s EngineSession
+	var detail []byte
+	if err := row.Scan(&s.SessionID, &s.StartedAt, &s.ReadyAt, &s.SignalStart, &s.Status,
+		&s.StreamTotal, &s.StreamReady, &s.ConfigHash, &s.Version, &detail, &s.UpdatedAt); err != nil {
+		return s, err
+	}
+	_ = json.Unmarshal(detail, &s.Detail)
+	return s, nil
+}
+
+// CreateEngineSession persists a fresh session in the `initializing` state. It
+// never touches previous sessions or any signal rows.
+func (s *Store) CreateEngineSession(ctx context.Context, sess EngineSession) error {
+	raw, err := json.Marshal(sess.Detail)
+	if err != nil {
+		return err
+	}
+	if len(raw) == 0 || string(raw) == "null" {
+		raw = []byte("{}")
+	}
+	status := sess.Status
+	if status == "" {
+		status = "initializing"
+	}
+	_, err = s.pool.Exec(ctx, `INSERT INTO engine_sessions
+		(session_id, started_at, ready_at, signal_start_at, status, stream_total, stream_ready,
+		 config_hash, version, detail, updated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,NOW())
+		ON CONFLICT (session_id) DO UPDATE SET
+			started_at=EXCLUDED.started_at, ready_at=EXCLUDED.ready_at,
+			signal_start_at=EXCLUDED.signal_start_at, status=EXCLUDED.status,
+			stream_total=EXCLUDED.stream_total, stream_ready=EXCLUDED.stream_ready,
+			config_hash=EXCLUDED.config_hash, version=EXCLUDED.version,
+			detail=EXCLUDED.detail, updated_at=NOW()`,
+		sess.SessionID, sess.StartedAt, sess.ReadyAt, sess.SignalStart, status,
+		sess.StreamTotal, sess.StreamReady, sess.ConfigHash, sess.Version, string(raw))
+	return err
+}
+
+// UpdateEngineSession refreshes progress/readiness of an existing session.
+func (s *Store) UpdateEngineSession(ctx context.Context, sess EngineSession) error {
+	raw, err := json.Marshal(sess.Detail)
+	if err != nil {
+		return err
+	}
+	if len(raw) == 0 || string(raw) == "null" {
+		raw = []byte("{}")
+	}
+	_, err = s.pool.Exec(ctx, `UPDATE engine_sessions SET
+		ready_at=$2, signal_start_at=$3, status=$4, stream_total=$5, stream_ready=$6,
+		config_hash=$7, version=$8, detail=$9::jsonb, updated_at=NOW()
+		WHERE session_id=$1`,
+		sess.SessionID, sess.ReadyAt, sess.SignalStart, sess.Status,
+		sess.StreamTotal, sess.StreamReady, sess.ConfigHash, sess.Version, string(raw))
+	return err
+}
+
+// LatestEngineSession returns the most recent session row.
+func (s *Store) LatestEngineSession(ctx context.Context) (EngineSession, bool, error) {
+	row := s.pool.QueryRow(ctx, `SELECT `+engineSessionColumns+` FROM engine_sessions
+		ORDER BY started_at DESC, updated_at DESC LIMIT 1`)
+	sess, err := scanEngineSession(row)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return EngineSession{}, false, nil
+		}
+		return EngineSession{}, false, err
+	}
+	return sess, true, nil
+}
+
+// GetEngineSession returns one session by id.
+func (s *Store) GetEngineSession(ctx context.Context, id string) (EngineSession, bool, error) {
+	row := s.pool.QueryRow(ctx, `SELECT `+engineSessionColumns+` FROM engine_sessions WHERE session_id=$1`, id)
+	sess, err := scanEngineSession(row)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return EngineSession{}, false, nil
+		}
+		return EngineSession{}, false, err
+	}
+	return sess, true, nil
+}
+
+// ListEngineSessions returns the newest sessions first.
+func (s *Store) ListEngineSessions(ctx context.Context, limit int) ([]EngineSession, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	rows, err := s.pool.Query(ctx, `SELECT `+engineSessionColumns+` FROM engine_sessions
+		ORDER BY started_at DESC, updated_at DESC LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]EngineSession, 0, limit)
+	for rows.Next() {
+		sess, err := scanEngineSession(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sess)
+	}
+	return out, rows.Err()
+}
+
+// LiveStateRow is one persisted live-stream state, used on startup to rebuild
+// indicator state without re-running signal generation over history.
+type LiveStateRow struct {
+	Exchange   string
+	Symbol     string
+	Timeframe  string
+	LastClosed *time.Time
+	State      map[string]any
+}
+
+// LoadLiveStates returns every persisted live stream state.
+func (s *Store) LoadLiveStates(ctx context.Context) ([]LiveStateRow, error) {
+	rows, err := s.pool.Query(ctx, `SELECT exchange_code, symbol, timeframe, last_closed_time,
+		COALESCE(state,'{}'::jsonb) FROM live_states`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []LiveStateRow
+	for rows.Next() {
+		var row LiveStateRow
+		var raw []byte
+		if err := rows.Scan(&row.Exchange, &row.Symbol, &row.Timeframe, &row.LastClosed, &raw); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal(raw, &row.State)
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+// FindOpenSignal returns the newest still-open live signal for one stream,
+// ignoring signals whose configuration fingerprint no longer matches. It lets a
+// restart recover an active trade instead of discarding it.
+func (s *Store) FindOpenSignal(ctx context.Context, exchange, symbol, timeframe, configHash string) (domain.Signal, bool, error) {
+	row := s.pool.QueryRow(ctx, `SELECT `+signalColumns+` FROM signals
+		WHERE exchange_code=$1 AND symbol=$2 AND timeframe=$3 AND config_hash=$4
+			AND status IN ('EXTREME_DETECTED','WAITING_REVERSAL','WAITING_CONFIRMATION','CONFIRMED','ACTIVE')
+		ORDER BY extreme_time DESC LIMIT 1`, exchange, symbol, timeframe, configHash)
+	sig, err := scanSignal(row)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.Signal{}, false, nil
+		}
+		return domain.Signal{}, false, err
+	}
+	return sig, true, nil
 }

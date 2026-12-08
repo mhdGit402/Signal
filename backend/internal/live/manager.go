@@ -48,6 +48,21 @@ type streamRuntime struct {
 	lastEvalSave    time.Time
 	lastPublish     time.Time
 	pending         []domain.Candle
+
+	// Forward-only session state. A stream becomes ready only after its
+	// indicators are initialized and its signal-generation boundary is set;
+	// until then no market event can produce a signal.
+	ready               bool
+	phase               string
+	sessionID           string
+	boundary            domain.SignalBoundary
+	warmupCount         int
+	awaitingFirstCandle bool
+	recovered           bool
+	recoveredSignal     string
+	errText             string
+	updatedAt           time.Time
+	lastSnapshot        Snapshot
 }
 
 type Manager struct {
@@ -77,6 +92,10 @@ type Manager struct {
 	reloadCh chan struct{}
 	sem      chan struct{}
 	wg       sync.WaitGroup
+
+	session   *sessionState
+	syncTotal int
+	syncDone  int
 }
 
 func New(cfg config.Config, st *store.Store, registry *exchange.Registry, hub *ws.Hub, log *slog.Logger) *Manager {
@@ -97,11 +116,22 @@ func New(cfg config.Config, st *store.Store, registry *exchange.Registry, hub *w
 	return m
 }
 
+// Start runs the forward-only startup sequence and then the poll loop.
+//
+// Startup order is fixed:
+//  1. restore persisted market prices,
+//  2. load the live configuration and the exchange/pair catalog,
+//  3. establish the application session id and initialization timestamp,
+//  4. synchronize every configured stream: fetch warm-up candles, initialize
+//     indicators, establish the signal-generation boundary and recover any
+//     active trade,
+//  5. open the exchange WebSockets and mark the engine ready,
+//  6. evaluate new market events only, forward from the boundary.
+//
+// Warm-up candles are fed to indicators and never to the signal state machine,
+// so a restart can never reconstruct historical signals.
 func (m *Manager) Start(ctx context.Context) {
-	m.restoreMarket(ctx)
-	m.reloadConfig(ctx)
-	m.loadCatalog(ctx)
-	m.dispatch(ctx)
+	m.Startup(ctx)
 
 	m.wg.Add(1)
 	go func() {
@@ -345,7 +375,7 @@ func (m *Manager) updateOpenCandle(exchangeCode, symbol, timeframe string, candl
 		return
 	}
 	ss.mu.Lock()
-	if ss.engine != nil {
+	if ss.engine != nil && ss.ready {
 		if ss.openCandle == nil || !candle.OpenTime.Before(ss.openCandle.OpenTime) {
 			cc := candle
 			ss.openCandle = &cc
@@ -362,8 +392,13 @@ func (m *Manager) applyClosedCandle(ctx context.Context, task streamTask, candle
 		return
 	}
 	ss.mu.Lock()
-	if ss.engine == nil || ss.inds == nil {
-		ss.pending = append(ss.pending, candle)
+	if ss.engine == nil || ss.inds == nil || !ss.ready {
+		// The stream has no forward-only boundary yet. Buffer a bounded amount
+		// and let the next full synchronization establish the boundary from a
+		// complete candle set; buffered candles are never replayed as signals.
+		if len(ss.pending) < 512 {
+			ss.pending = append(ss.pending, candle)
+		}
 		ss.mu.Unlock()
 		return
 	}
@@ -398,7 +433,7 @@ func (m *Manager) evaluateSymbol(ctx context.Context, exchangeCode, symbol strin
 	m.mu.RUnlock()
 	for _, it := range items {
 		it.ss.mu.Lock()
-		if it.ss.engine != nil {
+		if it.ss.engine != nil && it.ss.ready {
 			m.evaluateLocked(ctx, it.task, it.ss, false)
 		}
 		it.ss.mu.Unlock()
@@ -482,6 +517,22 @@ func (m *Manager) runStream(ctx context.Context, task streamTask, ss *streamRunt
 	}
 }
 
+// doRunStream performs one synchronization cycle for a stream.
+//
+// The cycle has three distinct responsibilities, in order:
+//
+//  1. Initialize (first cycle, or after a configuration change): fetch warm-up
+//     candles, feed them to the indicators only, establish the signal-generation
+//     boundary, recover an active trade, then apply any candle that closed after
+//     the boundary.
+//  2. Incremental sync: fetch only the candles newer than the last processed
+//     one and apply each exactly once. A candle that closed before the boundary
+//     is applied to indicators but never to signal generation.
+//  3. Evaluation: recompute price-dependent values, run intrabar exit rules on
+//     live events only and publish the snapshot.
+//
+// No historical candle ever reaches the signal state machine as a fresh setup,
+// so a restart cannot reconstruct historical signals.
 func (m *Manager) doRunStream(ctx context.Context, task streamTask, ss *streamRuntime, force bool) error {
 	m.mu.RLock()
 	cfg := m.liveCfg
@@ -525,65 +576,104 @@ func (m *Manager) doRunStream(ctx context.Context, task streamTask, ss *streamRu
 		liveErr = "market ticker unavailable: " + tickErr.Error()
 	}
 
+	cfgHash := algorithm.ConfigFingerprint(algoCfg)
+
 	ss.mu.Lock()
+	needInit := !ss.initialized || ss.cfgHash != cfgHash || !ss.ready
 	lastClosed := ss.lastClosed
 	ss.mu.Unlock()
 
-	start := now.Add(-1000 * duration)
-	if !lastClosed.IsZero() {
-		start = lastClosed
-	}
-	candles, err := exchange.FetchRange(ctx, adapter, task.symbol, task.timeframe, start, now, 10000)
-	if err != nil {
-		return fmt.Errorf("fetch candles: %w", err)
+	var candles []domain.Candle
+	if needInit {
+		// Warm-up window: enough confirmed candles to make every rolling
+		// indicator ready before the boundary is drawn.
+		warmupBars := m.warmupCandles(algoCfg)
+		start := now.Add(-time.Duration(warmupBars) * duration)
+		candles, err = exchange.FetchRange(ctx, adapter, task.symbol, task.timeframe, start, now, warmupBars+200)
+		if err != nil {
+			return fmt.Errorf("fetch warm-up candles: %w", err)
+		}
+	} else {
+		start := lastClosed
+		if start.IsZero() {
+			start = now.Add(-1000 * duration)
+		}
+		candles, err = exchange.FetchRange(ctx, adapter, task.symbol, task.timeframe, start, now, 10000)
+		if err != nil {
+			return fmt.Errorf("fetch candles: %w", err)
+		}
 	}
 
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
 
-	cfgHash := algorithm.ConfigFingerprint(algoCfg)
-	if !ss.initialized || ss.cfgHash != cfgHash {
-		ss.engine = algorithm.New(algoCfg, task.exchange, task.symbol, task.timeframe)
-		ss.inds = strategy.NewIndicatorSet(algoCfg)
-		ss.initialized = true
-		ss.cfgHash = cfgHash
-		ss.exitSensitivity = algoCfg.ExitSensitivity
-		ss.lastClosed = time.Time{}
-		ss.lastCandle = nil
-		ss.openCandle = nil
-		ss.lastSnap = strategy.Snapshot{}
-		ss.persisted = map[string]persistedSignal{}
-		ss.pending = nil
-		lastClosed = time.Time{}
-	}
-
 	sort.Slice(candles, func(i, j int) bool { return candles[i].OpenTime.Before(candles[j].OpenTime) })
-	seen := map[int64]struct{}{}
-	var newClosed []domain.Candle
-	var openCandle *domain.Candle
-	for i := range candles {
-		c := candles[i]
-		if c.Closed && !c.CloseTime.After(now) {
-			if !lastClosed.IsZero() && !c.OpenTime.After(lastClosed) {
-				continue
+
+	if needInit {
+		// Establish the boundary only after the market data for this stream has
+		// been synchronized successfully. The readiness moment is this instant.
+		readyAt := time.Now().UTC()
+		var warmup []domain.Candle
+		var pending []domain.Candle
+		var openCandle *domain.Candle
+		for i := range candles {
+			c := candles[i]
+			if c.Closed && !c.CloseTime.After(readyAt) {
+				warmup = append(warmup, c)
+			} else {
+				cc := c
+				openCandle = &cc
 			}
-			if _, dup := seen[c.OpenTime.UnixMilli()]; dup {
-				continue
+		}
+		// Keep only the newest candles for indicator warm-up; anything older
+		// cannot influence a rolling window.
+		limit := m.warmupCandles(algoCfg)
+		if len(warmup) > limit {
+			warmup = warmup[len(warmup)-limit:]
+		}
+		m.initializeLocked(ss, task, algoCfg, warmup, readyAt)
+		if openCandle != nil {
+			ss.openCandle = openCandle
+		}
+		for _, c := range ss.pending {
+			pending = append(pending, c)
+		}
+		ss.pending = nil
+		for _, c := range pending {
+			if c.Closed && !c.CloseTime.After(readyAt) && (ss.lastClosed.IsZero() || c.OpenTime.After(ss.lastClosed)) {
+				m.processClosedLocked(ss, c)
 			}
-			seen[c.OpenTime.UnixMilli()] = struct{}{}
-			newClosed = append(newClosed, c)
-		} else {
-			cc := c
-			openCandle = &cc
+		}
+		m.log.Info("stream synchronized and ready for forward-only signals",
+			"exchange", task.exchange, "symbol", task.symbol, "timeframe", task.timeframe,
+			"session", ss.sessionID, "warmup_candles", ss.warmupCount,
+			"signal_start", ss.boundary.SignalStart, "first_eligible_candle", ss.boundary.FirstEligibleCandleOpen,
+			"recovered", ss.recovered)
+		m.recordStreamReady()
+	} else {
+		seen := map[int64]struct{}{}
+		var openCandle *domain.Candle
+		for i := range candles {
+			c := candles[i]
+			if c.Closed && !c.CloseTime.After(now) {
+				if !lastClosed.IsZero() && !c.OpenTime.After(lastClosed) {
+					continue
+				}
+				if _, dup := seen[c.OpenTime.UnixMilli()]; dup {
+					continue
+				}
+				seen[c.OpenTime.UnixMilli()] = struct{}{}
+				m.processClosedLocked(ss, c)
+			} else {
+				cc := c
+				openCandle = &cc
+			}
+		}
+		if openCandle != nil && !openCandle.OpenTime.Before(ss.lastClosed) {
+			ss.openCandle = openCandle
 		}
 	}
-	if openCandle != nil {
-		ss.openCandle = openCandle
-	}
 
-	for _, c := range newClosed {
-		m.processClosedLocked(ss, c)
-	}
 	if ss.lastCandle == nil {
 		return fmt.Errorf("no closed candles available for %s %s %s", task.exchange, task.symbol, task.timeframe)
 	}
@@ -593,8 +683,8 @@ func (m *Manager) doRunStream(ctx context.Context, task streamTask, ss *streamRu
 	m.saveStateLocked(ctx, task, ss, now)
 	ss.engine.Prune(now.Add(-24 * time.Hour))
 
-	if len(newClosed) > 0 {
-		if err := m.store.UpsertCandles(ctx, newClosed); err != nil {
+	if len(candles) > 0 {
+		if err := m.store.UpsertCandles(ctx, candles); err != nil {
 			m.log.Warn("cache candles failed", "error", err)
 		}
 	}
@@ -606,16 +696,22 @@ func (m *Manager) doRunStream(ctx context.Context, task streamTask, ss *streamRu
 
 // processClosedLocked applies a confirmed candle exactly once, in ascending
 // open-time order. Duplicate, delayed and out-of-order candles are ignored.
+//
+// Indicator state is always advanced, but the signal state machine only sees
+// candles that closed at or after this stream's signal-generation boundary. A
+// candle that was already complete when the engine initialized can therefore
+// never open a setup.
 func (m *Manager) processClosedLocked(ss *streamRuntime, candle domain.Candle) bool {
-	if ss.engine == nil || ss.inds == nil {
+	if ss.engine == nil || ss.inds == nil || !ss.ready {
 		return false
 	}
 	if !ss.lastClosed.IsZero() && !candle.OpenTime.After(ss.lastClosed) {
 		return false
 	}
 	snap := ss.inds.Update(candle)
-	if snap.HARSI.Ready {
+	if snap.HARSI.Ready && ss.boundary.QualifiesCandle(candle) {
 		ss.engine.Process(strategy.InputFrom(candle, snap))
+		ss.awaitingFirstCandle = false
 	}
 	ss.lastSnap = snap
 	ss.lastClosed = candle.OpenTime
@@ -656,10 +752,13 @@ func (m *Manager) evaluateLocked(ctx context.Context, task streamTask, ss *strea
 				cc.Low = price
 			}
 			preview := ss.inds.Preview(cc)
+			// Forward-only: the intrabar rule only ever sees live price events
+			// observed after the boundary. Replayed or stale events (market time
+			// before the boundary) are ignored by ExitAtPrice.
 			if preview.HARSI.Ready && ss.engine.ExitExtremeReached(current, preview.HARSI.Close) {
 				in := strategy.InputFrom(cc, preview)
 				at := now
-				if hasMarket && !marketRow.MarketTime.IsZero() {
+				if hasMarket && !marketRow.MarketTime.IsZero() && !marketRow.MarketTime.Before(ss.boundary.SignalStart) {
 					at = marketRow.MarketTime
 				}
 				if ss.engine.ExitAtPrice(in, price, at, "EXIT_EXTREME") {
@@ -760,6 +859,7 @@ func (m *Manager) evaluateLocked(ctx context.Context, task streamTask, ss *strea
 		State:         ss.engine.State(),
 		RecentSignals: recent,
 		ExitPending:   exitPending,
+		ForwardOnly:   m.forwardOnlyInfo(ss),
 		UpdatedAt:     now,
 	}
 	if ss.lastCandle != nil {
@@ -828,6 +928,23 @@ func (m *Manager) persistSignalsLocked(ctx context.Context, task streamTask, ss 
 			sig.ID = prev.id
 			continue
 		}
+		// Forward-only provenance. A setup can only reach this point through a
+		// qualifying event after the boundary, but the record is stamped from the
+		// boundary regardless so history can always be attributed and audited.
+		if sig.GenerationMode == "" {
+			sig.GenerationMode = domain.GenerationModeForward
+		}
+		if sig.SessionID == "" {
+			sig.SessionID = ss.sessionID
+		}
+		if sig.GeneratedAt == nil {
+			generatedAt := now.UTC()
+			sig.GeneratedAt = &generatedAt
+		}
+		if sig.SourceEventTime == nil && sig.ExtremeCandle != nil {
+			sourceTime := ss.boundary.SourceTime(*sig.ExtremeCandle)
+			sig.SourceEventTime = &sourceTime
+		}
 		id, err := m.store.UpsertSignal(ctx, sig, sig.Events)
 		if err != nil {
 			m.log.Warn("persist live signal failed", "error", err, "signal", key)
@@ -862,6 +979,13 @@ func (m *Manager) saveStateLocked(ctx context.Context, task streamTask, ss *stre
 		"lastClosed": ss.lastClosed,
 		"indicators": buildIndicatorSnapshot(ss.lastSnap, cfg),
 		"updatedAt":  now,
+		// Forward-only provenance: which session produced this state and from
+		// which boundary. The state is informational; indicator state is rebuilt
+		// from historical candles on restart, never replayed into signals.
+		"sessionId":               ss.sessionID,
+		"signalStartAt":           ss.boundary.SignalStart,
+		"firstEligibleCandleOpen": ss.boundary.FirstEligibleCandleOpen,
+		"warmupCandles":           ss.warmupCount,
 	}
 	if current := ss.engine.Current(); current != nil {
 		state["current"] = map[string]any{

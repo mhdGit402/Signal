@@ -17,9 +17,14 @@ import (
 func (s *Server) getLiveStatus(c *gin.Context) {
 	cfg, loaded := s.live.Config()
 	snapshots := s.live.Snapshots()
+	ready := map[string]live.StreamStatus{}
+	for _, status := range s.live.EngineSession().Streams {
+		ready[status.Exchange+"|"+status.Symbol+"|"+status.Timeframe] = status
+	}
 	summary := make([]gin.H, 0, len(snapshots))
 	for _, snap := range snapshots {
-		summary = append(summary, gin.H{
+		status, hasStatus := ready[snap.Exchange+"|"+snap.Symbol+"|"+snap.Timeframe]
+		entry := gin.H{
 			"exchange":         snap.Exchange,
 			"symbol":           snap.Symbol,
 			"timeframe":        snap.Timeframe,
@@ -34,7 +39,11 @@ func (s *Server) getLiveStatus(c *gin.Context) {
 			"marketTime":       snap.Market.MarketTime,
 			"connectionStatus": snap.Market.ConnectionStatus,
 			"source":           snap.Market.Source,
-		})
+		}
+		if hasStatus {
+			entry["forwardOnly"] = status
+		}
+		summary = append(summary, entry)
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"configLoaded": loaded,

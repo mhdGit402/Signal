@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Filter, RefreshCw, X } from 'lucide-react'
+import { Filter, Radio, RefreshCw, ShieldCheck, X } from 'lucide-react'
 import { api } from '@/lib/api'
 import { cn } from '@/lib/cn'
-import { fmtNumber, fmtPct, fmtSigned, pnlTone, timeAgo } from '@/lib/format'
-import type { Signal, SignalSummary, Timeframe } from '@/lib/types'
+import { fmtDateTime, fmtNumber, fmtPct, fmtSigned, pnlTone, timeAgo } from '@/lib/format'
+import type { Signal, SignalHistoryInfo, SignalScope, SignalSummary, Timeframe } from '@/lib/types'
 import { SignalTable } from '@/components/SignalTable'
 import {
   Badge,
@@ -55,8 +55,10 @@ const emptyFilters: Filters = {
   to: '',
 }
 
-function filterParams(filters: Filters) {
+function filterParams(filters: Filters, scope: SignalScope, sessionId: string) {
   return {
+    scope,
+    sessionId: scope === 'session' ? sessionId : undefined,
     exchange: filters.exchange || undefined,
     symbol: filters.symbol || undefined,
     timeframe: filters.timeframe || undefined,
@@ -107,6 +109,8 @@ export function SignalsPage() {
   const [error, setError] = useState('')
   const [loadedAt, setLoadedAt] = useState('')
   const [registrySymbols, setRegistrySymbols] = useState<string[]>([])
+  const [scope, setScope] = useState<SignalScope>('forward')
+  const [history, setHistory] = useState<SignalHistoryInfo | null>(null)
 
   useEffect(() => {
     api
@@ -117,29 +121,41 @@ export function SignalsPage() {
       })
   }, [])
 
-  const load = useCallback(async (nextFilters: Filters, nextOffset: number) => {
-    setLoading(true)
-    setError('')
-    const params = filterParams(nextFilters)
-    try {
-      const [list, summaryResponse] = await Promise.all([
-        api.signals({ ...params, limit: PAGE_SIZE, offset: nextOffset }),
-        api.signalsSummary(params),
-      ])
-      setSignals(list.data ?? [])
-      setTotal(list.total)
-      setSummary(summaryResponse.data)
-      setLoadedAt(new Date().toISOString())
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load signals')
-    } finally {
-      setLoading(false)
-    }
-  }, [])
+  useEffect(() => {
+    api
+      .signalHistoryInfo()
+      .then((response) => setHistory(response.data))
+      .catch(() => {
+        // The banner is informational; the table still works without it.
+      })
+  }, [loadedAt])
+
+  const load = useCallback(
+    async (nextFilters: Filters, nextOffset: number, nextScope: SignalScope) => {
+      setLoading(true)
+      setError('')
+      const params = filterParams(nextFilters, nextScope, history?.session.sessionId ?? '')
+      try {
+        const [list, summaryResponse] = await Promise.all([
+          api.signals({ ...params, limit: PAGE_SIZE, offset: nextOffset }),
+          api.signalsSummary(params),
+        ])
+        setSignals(list.data ?? [])
+        setTotal(list.total)
+        setSummary(summaryResponse.data)
+        setLoadedAt(new Date().toISOString())
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to load signals')
+      } finally {
+        setLoading(false)
+      }
+    },
+    [history?.session.sessionId],
+  )
 
   useEffect(() => {
-    void load(applied, offset)
-  }, [applied, offset, load])
+    void load(applied, offset, scope)
+  }, [applied, offset, scope, load])
 
   const activeFilterCount = useMemo(
     () => Object.values(applied).filter((value) => value !== '').length,
@@ -170,7 +186,7 @@ export function SignalsPage() {
         action={
           <div className="flex flex-wrap items-center gap-2">
             <Badge tone="neutral">{total} signals</Badge>
-            <Button variant="secondary" size="sm" onClick={() => void load(applied, offset)} loading={loading}>
+            <Button variant="secondary" size="sm" onClick={() => void load(applied, offset, scope)} loading={loading}>
               <RefreshCw className="h-3.5 w-3.5" /> Refresh
             </Button>
           </div>
@@ -312,6 +328,69 @@ export function SignalsPage() {
       {error && (
         <div className="rounded-xl border border-bear/25 bg-bear/[0.07] px-4 py-3 text-sm text-bear">{error}</div>
       )}
+
+      <Card>
+        <CardHeader
+          title={
+            <span className="flex items-center gap-2">
+              <Radio className="h-3.5 w-3.5 text-accent-400" /> Forward-only generation
+            </span>
+          }
+          subtitle="Historical candles only warm the indicators. A signal is recorded only from a market event that happens after the engine became ready."
+          action={
+            <div className="flex items-center gap-2">
+              {history && (
+                <Badge tone={history.session.status === 'ready' ? 'accent' : 'warn'} dot>
+                  {history.session.status === 'ready' ? 'engine ready' : history.session.status}
+                </Badge>
+              )}
+              <Select value={scope} onChange={(event) => setScope(event.target.value as SignalScope)}>
+                <option value="forward">Forward only</option>
+                <option value="all">All records</option>
+                <option value="legacy">Pre-policy records</option>
+                <option value="session">This session</option>
+              </Select>
+            </div>
+          }
+        />
+        <CardBody className="space-y-3">
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+            <Stat label="Session" value={history?.session.sessionId?.slice(0, 8) ?? '—'} />
+            <Stat
+              label="Signals from"
+              value={history?.session.signalStartAt ? fmtDateTime(history.session.signalStartAt) : '—'}
+            />
+            <Stat label="Forward signals" value={fmtNumber(history?.forwardSignals ?? 0, 0)} tone="bull" />
+            <Stat
+              label="Pre-policy"
+              value={fmtNumber(history?.legacySignals ?? 0, 0)}
+              tone={(history?.legacySignals ?? 0) > 0 ? 'warn' : 'neutral'}
+            />
+          </div>
+          {scope === 'forward' && (
+            <div className="flex gap-2 rounded-xl border border-accent-500/20 bg-accent-500/[0.05] p-3 text-[11px] leading-relaxed text-slate-400">
+              <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-accent-400" />
+              <span>
+                Showing only signals generated by this application after its startup boundary.
+                {(history?.legacySignals ?? 0) > 0 && (
+                  <>
+                    {' '}
+                    {history?.legacySignals} older record{history?.legacySignals === 1 ? '' : 's'} produced before
+                    forward-only generation {history?.legacySignals === 1 ? 'is' : 'are'} preserved but hidden here —
+                    switch to “Pre-policy records” to inspect {history?.legacySignals === 1 ? 'it' : 'them'}.
+                  </>
+                )}
+              </span>
+            </div>
+          )}
+          {scope === 'legacy' && (
+            <div className="rounded-xl border border-warn/25 bg-warn/[0.06] p-3 text-[11px] leading-relaxed text-warn/90">
+              These rows predate the forward-only policy. They were reconstructed from historical candles during an
+              earlier startup and are kept for audit only — they are not live-generated signals.
+            </div>
+          )}
+        </CardBody>
+      </Card>
 
       <Card>
         <CardHeader

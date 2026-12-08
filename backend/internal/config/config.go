@@ -25,6 +25,17 @@ type Config struct {
 	OKXWSURL           string
 	MarketStaleAfter   time.Duration
 	RefreshTimeout     time.Duration
+	// WarmupCandles is how many confirmed candles are fetched per stream at
+	// startup purely to initialize rolling indicator state (RSI, HARSI, CT
+	// volume, price EMA). Warm-up candles never reach signal generation.
+	WarmupCandles int
+	// SignalBoundarySkew is the clock-skew allowance subtracted from the engine
+	// readiness moment when deriving the signal-generation boundary. A candle
+	// that closed earlier than this before readiness does not qualify.
+	SignalBoundarySkew time.Duration
+	// InitialSyncTimeout bounds the startup market-data synchronization. Streams
+	// that are not synchronized in time become ready on their first full cycle.
+	InitialSyncTimeout time.Duration
 }
 
 func Load() Config {
@@ -45,6 +56,9 @@ func Load() Config {
 		OKXWSURL:           strings.TrimRight(env("OKX_WS_URL", "wss://ws.okx.com:8443/ws/v5/public"), "/"),
 		MarketStaleAfter:   envDuration("MARKET_STALE_AFTER", 30*time.Second),
 		RefreshTimeout:     envDuration("REFRESH_TIMEOUT", 20*time.Second),
+		WarmupCandles:      envInt("WARMUP_CANDLES", 600),
+		SignalBoundarySkew: envDuration("SIGNAL_BOUNDARY_SKEW", 2*time.Second),
+		InitialSyncTimeout: envDuration("INITIAL_SYNC_TIMEOUT", 45*time.Second),
 	}
 }
 
@@ -57,6 +71,12 @@ func (c Config) Validate() error {
 	}
 	if c.MaxBacktestCandles < 1000 {
 		return fmt.Errorf("MAX_BACKTEST_CANDLES must be at least 1000")
+	}
+	if c.WarmupCandles < 50 {
+		return fmt.Errorf("WARMUP_CANDLES must be at least 50")
+	}
+	if c.SignalBoundarySkew < 0 {
+		return fmt.Errorf("SIGNAL_BOUNDARY_SKEW must not be negative")
 	}
 	return nil
 }

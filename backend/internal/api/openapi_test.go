@@ -19,7 +19,7 @@ func TestOpenAPISpecParsesAndMatchesVersion(t *testing.T) {
 	if doc.Info.Version != Version {
 		t.Fatalf("openapi version=%q want %q", doc.Info.Version, Version)
 	}
-	for _, path := range []string{"/live/markets", "/live/refresh", "/signals/summary"} {
+	for _, path := range []string{"/live/markets", "/live/refresh", "/live/session", "/signals/summary", "/signals/history"} {
 		if _, ok := doc.Paths[path]; !ok {
 			t.Fatalf("openapi spec is missing %s", path)
 		}

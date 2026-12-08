@@ -71,6 +71,7 @@ func run() error {
 	backtests.Start(ctx, 2)
 	defer backtests.Wait()
 
+	live.Version = api.Version
 	liveManager := live.New(cfg, st, registry, hub, logger)
 	if cfg.LiveEnabled {
 		liveManager.Start(ctx)

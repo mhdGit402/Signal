@@ -25,6 +25,28 @@ const (
 	CapitalModeIndependent = "independent"
 
 	DataModeCandleClose = "candle_close"
+
+	// GenerationModeForward marks a signal produced live by this application
+	// after its signal-generation boundary. GenerationModeLegacy marks rows that
+	// predate the forward-only policy; they are preserved but never presented as
+	// forward-only history.
+	GenerationModeForward = "forward"
+	GenerationModeLegacy  = "legacy"
+
+	// DefaultSignalBoundarySkew is how far before the engine readiness moment a
+	// confirmed candle may close and still count as qualifying. It absorbs
+	// exchange clock skew of a few seconds without letting a candle that was
+	// already complete during startup qualify.
+	DefaultSignalBoundarySkew = 2 * time.Second
+
+	// SignalHistoryScopeForward is the default history scope: genuine forward-only
+	// signals from the running application session.
+	SignalHistoryScopeForward = "forward"
+	// SignalHistoryScopeAll returns every signal, including rows recovered from
+	// an earlier session or recorded before the forward-only policy.
+	SignalHistoryScopeAll = "all"
+	// SignalHistoryScopeLegacy returns only rows that predate forward-only mode.
+	SignalHistoryScopeLegacy = "legacy"
 )
 
 var SupportedTimeframes = []string{Timeframe1m, Timeframe5m, Timeframe15m}
@@ -463,8 +485,144 @@ type Signal struct {
 	ConfigSnapshot map[string]any `json:"configSnapshot,omitempty"`
 	ConfigHash     string         `json:"configHash,omitempty"`
 	Events         []SignalEvent  `json:"events,omitempty"`
-	CreatedAt      time.Time      `json:"createdAt"`
-	UpdatedAt      time.Time      `json:"updatedAt"`
+
+	// SessionID is the application session that generated the signal.
+	SessionID string `json:"sessionId,omitempty"`
+	// GenerationMode is "forward" for signals generated after the session's
+	// signal-generation boundary and "legacy" for pre-existing rows.
+	GenerationMode string `json:"generationMode,omitempty"`
+	// GeneratedAt is the UTC wall-clock moment the engine emitted the signal.
+	GeneratedAt *time.Time `json:"generatedAt,omitempty"`
+	// SourceEventTime is the market event (candle or live price) that triggered
+	// the signal. It is never earlier than the session boundary for forward rows.
+	SourceEventTime *time.Time `json:"sourceEventTime,omitempty"`
+
+	CreatedAt time.Time `json:"createdAt"`
+	UpdatedAt time.Time `json:"updatedAt"`
+}
+
+// SignalBoundary is the explicit, persisted start boundary for forward-only
+// signal generation in one application session. Nothing is evaluated before it
+// and no signal may carry an earlier source event time.
+//
+// Times are UTC. Zero values mean "not yet established".
+//
+// The trigger rules are:
+//   - candle-close strategies only evaluate a confirmed candle whose close time
+//     is at or after SignalStart (minus a small clock-skew allowance), so a
+//     candle that was already complete during startup never qualifies;
+//   - intrabar strategies (extreme exit sensitivity) only evaluate live price
+//     events observed after SignalStart, never replayed ones.
+//
+// This type has no dependencies outside the standard library so the live engine
+// and the API can share one definition of the boundary rule.
+type SignalBoundary struct {
+	SessionID string
+	StartedAt time.Time
+	ReadyAt   time.Time
+	// SignalStart is the boundary itself: no signal source event may precede it.
+	SignalStart time.Time
+	// FirstEligibleCandleOpen is the open time of the first candle that is
+	// allowed to drive a candle-close signal. It is derived from the boundary and
+	// the timeframe so operators can see exactly which candle opens the session.
+	FirstEligibleCandleOpen time.Time
+	// Skew is the clock-skew allowance subtracted from the boundary.
+	Skew time.Duration
+	// Ready reports whether the engine has completed initialization.
+	Ready bool
+}
+
+// NewSignalBoundary builds a boundary for one stream. readyAt is the UTC moment
+// indicator initialization and market synchronization finished successfully.
+func NewSignalBoundary(sessionID string, startedAt, readyAt time.Time, timeframe string, skew time.Duration) SignalBoundary {
+	if skew < 0 {
+		skew = 0
+	}
+	if readyAt.IsZero() {
+		readyAt = startedAt
+	}
+	start := readyAt.Add(-skew).UTC()
+	b := SignalBoundary{
+		SessionID:   sessionID,
+		StartedAt:   startedAt.UTC(),
+		ReadyAt:     readyAt.UTC(),
+		SignalStart: start,
+		Skew:        skew,
+		Ready:       true,
+	}
+	if d, err := TimeframeDuration(timeframe); err == nil && d > 0 {
+		b.FirstEligibleCandleOpen = CandleOpenAt(start, d)
+	}
+	return b
+}
+
+// CandleOpenAt returns the open time of the timeframe bucket containing t.
+func CandleOpenAt(t time.Time, duration time.Duration) time.Time {
+	t = t.UTC()
+	if duration <= 0 {
+		return t
+	}
+	ms := t.UnixMilli()
+	d := duration.Milliseconds()
+	start := ms - mod(ms, d)
+	return time.UnixMilli(start).UTC()
+}
+
+func mod(a, b int64) int64 {
+	if b == 0 {
+		return 0
+	}
+	r := a % b
+	if r < 0 {
+		r += b
+	}
+	return r
+}
+
+// QualifiesCandle reports whether a confirmed candle may drive signal
+// generation. A candle qualifies only when it closed at or after the boundary;
+// candles that were already closed during startup never do.
+func (b SignalBoundary) QualifiesCandle(c Candle) bool {
+	if !b.Ready || b.SignalStart.IsZero() {
+		return false
+	}
+	if !c.Closed {
+		return false
+	}
+	closeTime := c.CloseTime
+	if closeTime.IsZero() {
+		// Adapters that omit CloseTime: derive it from the open time so the rule
+		// stays defined rather than silently accepting the candle.
+		if d, err := TimeframeDuration(c.Timeframe); err == nil {
+			closeTime = c.OpenTime.Add(d)
+		}
+	}
+	if closeTime.IsZero() {
+		return false
+	}
+	return !closeTime.Before(b.SignalStart)
+}
+
+// QualifiesLiveEvent reports whether a live price event observed at `at` may
+// drive an intrabar rule. Events stamped before the boundary are replayed or
+// stale and never qualify.
+func (b SignalBoundary) QualifiesLiveEvent(at time.Time) bool {
+	if !b.Ready || b.SignalStart.IsZero() {
+		return false
+	}
+	if at.IsZero() {
+		return false
+	}
+	return !at.Before(b.SignalStart)
+}
+
+// SourceTime returns the market event time that should be recorded on a signal
+// triggered by the supplied candle.
+func (b SignalBoundary) SourceTime(c Candle) time.Time {
+	if !c.CloseTime.IsZero() {
+		return c.CloseTime.UTC()
+	}
+	return c.OpenTime.UTC()
 }
 
 func (s *Signal) IsOpen() bool {

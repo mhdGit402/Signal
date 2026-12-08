@@ -28,7 +28,15 @@ import {
   timeAgo,
   titleCase,
 } from '@/lib/format'
-import type { LiveConfig, LiveSnapshot, RefreshReport, Signal, Timeframe, WsEnvelope } from '@/lib/types'
+import type {
+  EngineSession,
+  LiveConfig,
+  LiveSnapshot,
+  RefreshReport,
+  Signal,
+  Timeframe,
+  WsEnvelope,
+} from '@/lib/types'
 import { useSignalSocket, type SocketStatus } from '@/hooks/useSignalSocket'
 import { IndicatorPanel } from '@/components/IndicatorPanel'
 import { PriceChart } from '@/components/PriceChart'
@@ -96,6 +104,7 @@ export function LivePage() {
   const [feed, setFeed] = useState<FeedItem[]>([])
   const [lastRefresh, setLastRefresh] = useState<RefreshReport | null>(null)
   const [registrySymbols, setRegistrySymbols] = useState<string[]>([])
+  const [session, setSession] = useState<EngineSession | null>(null)
   const refreshGuard = useRef(false)
   const initialized = useRef(false)
 
@@ -132,10 +141,11 @@ export function LivePage() {
 
   useEffect(() => {
     let active = true
-    Promise.all([api.liveSnapshots(), api.getLiveConfig(), api.markets()])
-      .then(([snapshotResponse, configResponse, marketResponse]) => {
+    Promise.all([api.liveSnapshots(), api.getLiveConfig(), api.markets(), api.liveSession()])
+      .then(([snapshotResponse, configResponse, marketResponse, sessionResponse]) => {
         if (!active) return
         applySnapshots(snapshotResponse.data)
+        setSession(sessionResponse.data)
         setConfig(configResponse.data)
         setRegistrySymbols(marketResponse.data.map((item) => item.symbol))
         if (!initialized.current) {
@@ -156,6 +166,18 @@ export function LivePage() {
       active = false
     }
   }, [applySnapshots])
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      api
+        .liveSession()
+        .then((response) => setSession(response.data))
+        .catch(() => {
+          // Boundary state is informational; keep the last good value.
+        })
+    }, 15000)
+    return () => window.clearInterval(timer)
+  }, [])
 
   const onMessage = useCallback((message: WsEnvelope) => {
     if (message.type === 'refresh' && message.data) {
@@ -296,9 +318,16 @@ export function LivePage() {
     <>
       <SectionTitle
         title="Live signals"
-        subtitle="Real-time exchange WebSocket prices with closed-candle strategy evaluation. Every state transition is persisted."
+        subtitle="Forward-only generation: historical candles warm the indicators, and signals are only evaluated from market events after the engine became ready."
         action={
           <div className="flex flex-wrap items-center gap-2">
+            {session && (
+              <Badge tone={session.status === 'ready' ? 'accent' : 'warn'} dot>
+                {session.status === 'ready'
+                  ? `ready · ${session.readyCount}/${session.count} streams`
+                  : session.status}
+              </Badge>
+            )}
             <Badge tone={socketTone(socketStatus)} dot>
               WS {socketStatus}
             </Badge>

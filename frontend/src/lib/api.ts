@@ -4,6 +4,7 @@ import type {
   BacktestConfig,
   BacktestTrade,
   Candle,
+  EngineSession,
   Exchange,
   Health,
   LiveConfig,
@@ -14,6 +15,8 @@ import type {
   Paginated,
   RefreshResult,
   Signal,
+  SignalHistoryInfo,
+  SignalScope,
   SignalSummary,
   Timeframe,
 } from './types'
@@ -93,12 +96,16 @@ export const api = {
     }),
 
   liveStatus: () => request<LiveStatus>('/live/status'),
+  liveSession: () => request<ApiEnvelope<EngineSession>>('/live/session'),
+  signalHistoryInfo: () => request<ApiEnvelope<SignalHistoryInfo>>('/signals/history'),
   liveSnapshots: (params?: { exchange?: string; symbol?: string; timeframe?: string }) =>
     request<ApiEnvelope<LiveSnapshot[]>>(`/live/snapshots${query(params || {})}`),
   liveMarkets: () => request<ApiEnvelope<MarketPriceSnapshot[]>>('/live/markets'),
   refreshLive: () => request<ApiEnvelope<RefreshResult>>('/live/refresh', { method: 'POST' }),
 
   signals: (params: {
+    scope?: SignalScope
+    sessionId?: string
     exchange?: string
     symbol?: string
     timeframe?: string
@@ -112,6 +119,8 @@ export const api = {
     offset?: number
   }) => request<Paginated<Signal>>(`/signals${query(params)}`),
   signalsSummary: (params: {
+    scope?: SignalScope
+    sessionId?: string
     exchange?: string
     symbol?: string
     timeframe?: string

@@ -4,6 +4,7 @@ import {
   Check,
   Database,
   ExternalLink,
+  Radio,
   RadioTower,
   RotateCcw,
   Save,
@@ -13,7 +14,7 @@ import {
 import { api } from '@/lib/api'
 import { cn } from '@/lib/cn'
 import { fmtDateTime, fmtNumber, titleCase } from '@/lib/format'
-import type { Exchange, LiveConfig, LiveStatus, Timeframe } from '@/lib/types'
+import type { EngineSession, Exchange, LiveConfig, LiveStatus, Timeframe } from '@/lib/types'
 import {
   Badge,
   Button,
@@ -127,6 +128,7 @@ export function SettingsPage() {
   const [exchanges, setExchanges] = useState<Exchange[]>([])
   const [symbols, setSymbols] = useState<string[]>(['BTCUSDT', 'SOLUSDT'])
   const [status, setStatus] = useState<LiveStatus | null>(null)
+  const [session, setSession] = useState<EngineSession | null>(null)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [toggling, setToggling] = useState<string | null>(null)
@@ -135,9 +137,10 @@ export function SettingsPage() {
 
   useEffect(() => {
     let active = true
-    Promise.all([api.getLiveConfig(), api.exchanges(), api.liveStatus(), api.markets()])
-      .then(([configResponse, exchangeResponse, statusResponse, marketResponse]) => {
+    Promise.all([api.getLiveConfig(), api.exchanges(), api.liveStatus(), api.markets(), api.liveSession()])
+      .then(([configResponse, exchangeResponse, statusResponse, marketResponse, sessionResponse]) => {
         if (!active) return
+        setSession(sessionResponse.data)
         const next = toForm(configResponse.data)
         setForm(next)
         setOriginal(next)
@@ -195,6 +198,7 @@ export function SettingsPage() {
       setNotice('Live configuration saved. The stream manager reloads on the next tick and rebuilds its indicators.')
       try {
         setStatus(await api.liveStatus())
+        setSession((await api.liveSession()).data)
       } catch {
         // Non-fatal: the status refresh is best effort.
       }
@@ -634,6 +638,70 @@ export function SettingsPage() {
           </Card>
 
           <Card>
+            <CardHeader
+              title={
+                <span className="flex items-center gap-2">
+                  <Radio className="h-4 w-4 text-accent-400" /> Forward-only generation
+                </span>
+              }
+              subtitle="Historical candles warm the indicators only; signals start after the boundary."
+              action={
+                session ? (
+                  <Badge tone={session.status === 'ready' ? 'accent' : 'warn'} dot>
+                    {session.status}
+                  </Badge>
+                ) : undefined
+              }
+            />
+            <CardBody className="space-y-1">
+              <Row label="Session" value={session ? session.sessionId.slice(0, 8) : '—'} />
+              <Row label="Started" value={session ? fmtDateTime(session.startedAt) : '—'} />
+              <Row label="Ready at" value={session?.readyAt ? fmtDateTime(session.readyAt) : 'initialising'} />
+              <Row label="Signals from" value={session?.signalStartAt ? fmtDateTime(session.signalStartAt) : '—'} />
+              <Row label="Warm-up candles" value={session ? String(session.warmupCandles) : '—'} />
+              <Row
+                label="Streams ready"
+                value={session ? `${session.readyCount} / ${session.count}` : '—'}
+              />
+              <Row label="Recovered trade" value={session?.recovered ? 'yes — resumed, not re-signalled' : 'none'} />
+              {session && session.streams.length > 0 && (
+                <div className="max-h-56 space-y-1 overflow-y-auto pt-2">
+                  {session.streams.map((stream) => (
+                    <div
+                      key={`${stream.exchange}-${stream.symbol}-${stream.timeframe}`}
+                      className="rounded-lg border border-white/[0.05] bg-white/[0.02] px-2 py-1.5 text-[11px]"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-slate-400">
+                          {stream.exchange} · {stream.symbol} · {stream.timeframe}
+                        </span>
+                        <span
+                          className={cn(
+                            'rounded-full px-1.5 py-0.5 text-[9px] font-semibold uppercase',
+                            stream.ready
+                              ? 'bg-accent-500/10 text-accent-400'
+                              : stream.phase === 'failed'
+                                ? 'bg-bear/15 text-bear'
+                                : 'bg-warn/15 text-warn',
+                          )}
+                        >
+                          {stream.ready ? 'ready' : stream.phase}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 text-[10px] text-slate-600">
+                        first eligible candle{' '}
+                        {stream.firstEligibleCandleOpen ? fmtDateTime(stream.firstEligibleCandleOpen) : '—'}
+                        {stream.awaitingFirstCandle && ' · waiting'}
+                      </div>
+                      {stream.error && <div className="text-[10px] text-bear/80">{stream.error}</div>}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </CardBody>
+          </Card>
+
+          <Card>
             <CardHeader title="Data integrity" subtitle="How the engine avoids lookahead" />
             <CardBody className="space-y-3 text-[11px] leading-relaxed text-slate-400">
               <div className="flex gap-2">
@@ -645,6 +713,12 @@ export function SettingsPage() {
                 <Database className="mt-0.5 h-3.5 w-3.5 shrink-0 text-info" />
                 Invalidated setups and every lifecycle event are persisted, so nothing is discarded when a setup fails
                 to confirm.
+              </div>
+              <div className="flex gap-2">
+                <Radio className="mt-0.5 h-3.5 w-3.5 shrink-0 text-accent-400" />
+                Startup is forward-only: historical candles initialize RSI, Heikin Ashi, moving averages and CT Volume,
+                but they are never replayed through the signal state machine. Signals begin with the first candle that
+                closes after the engine became ready.
               </div>
               <div className="flex gap-2">
                 <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warn" />

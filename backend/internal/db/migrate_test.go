@@ -48,6 +48,8 @@ func TestMigrateIsIdempotent(t *testing.T) {
 		{"backtest_trades.exit_sensitivity", `SELECT exit_sensitivity FROM backtest_trades LIMIT 1`},
 		{"backtest_trades.liquidated", `SELECT liquidated FROM backtest_trades LIMIT 1`},
 		{"market_prices", `SELECT exchange_code, symbol, price, sequence FROM market_prices LIMIT 1`},
+		{"signals.session_id", `SELECT session_id, generation_mode, generated_at, source_event_time FROM signals LIMIT 1`},
+		{"engine_sessions", `SELECT session_id, started_at, ready_at, signal_start_at, status FROM engine_sessions LIMIT 1`},
 	}
 	for _, check := range checks {
 		rows, err := pool.Query(ctx, check.query)
@@ -160,6 +162,22 @@ func TestMigratePreservesExistingV1Data(t *testing.T) {
 	if tradeExit != "regular" || liquidated {
 		t.Fatalf("trade migration exit=%q liquidated=%v", tradeExit, liquidated)
 	}
+	// Forward-only upgrade: the pre-existing signal is preserved, classified as
+	// legacy and left without a session, so it can never be presented as a
+	// signal generated after a signal-generation boundary.
+	var legacyMode string
+	var legacySession *string
+	if err := pool.QueryRow(ctx, `SELECT generation_mode, session_id FROM signals WHERE id=$1`, upgradeID).
+		Scan(&legacyMode, &legacySession); err != nil {
+		t.Fatalf("read legacy signal: %v", err)
+	}
+	if legacyMode != "legacy" {
+		t.Fatalf("pre-existing signal must be classified as legacy, got %q", legacyMode)
+	}
+	if legacySession != nil {
+		t.Fatalf("pre-existing signal must not claim a session, got %v", *legacySession)
+	}
+
 	var preset []byte
 	if err := pool.QueryRow(ctx, `SELECT config FROM backtest_configs WHERE is_default`).Scan(&preset); err != nil {
 		t.Fatalf("read preset: %v", err)
