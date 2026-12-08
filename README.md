@@ -193,6 +193,7 @@ Live and backtest configurations are intentionally **separate**:
 | Data mode | `candle_close` | Only closed candles drive decisions |
 | Warm-up candles | `600` | `WARMUP_CANDLES` (min 50); indicator initialization only, never signalled |
 | Boundary skew | `2s` | `SIGNAL_BOUNDARY_SKEW`; tolerates exchange clock skew at the boundary |
+| Calculation mode | `candle_close` | `dataMode` on the live configuration: `candle_close` or `realtime` (see [docs/CALCULATION_MODES.md](docs/CALCULATION_MODES.md)) |
 | Initial sync timeout | `45s` | `INITIAL_SYNC_TIMEOUT`; a stream that misses it reports `failed` instead of signalling |
 | Time display | device local | Local/UTC toggle is display-only; storage and transport stay UTC |
 

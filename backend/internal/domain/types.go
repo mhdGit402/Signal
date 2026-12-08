@@ -25,6 +25,7 @@ const (
 	CapitalModeIndependent = "independent"
 
 	DataModeCandleClose = "candle_close"
+	DataModeRealTime    = "realtime"
 
 	// GenerationModeForward marks a signal produced live by this application
 	// after its signal-generation boundary. GenerationModeLegacy marks rows that
@@ -175,6 +176,10 @@ type BacktestConfig struct {
 	CTMALength       int     `json:"ctMaLength"`
 	RSILength        int     `json:"rsiLength"`
 	OpenSmoothing    int     `json:"openSmoothing"`
+	// DataMode selects the calculation mode for the run. It defaults to the
+	// candle-close mode; real-time runs are reported as approximate because a
+	// historical period has no intrabar ticks.
+	DataMode string `json:"dataMode"`
 }
 
 type AlgoConfig struct {
@@ -297,8 +302,8 @@ func (c *LiveConfig) Validate() error {
 	if c.DataMode == "" {
 		c.DataMode = DataModeCandleClose
 	}
-	if c.DataMode != DataModeCandleClose {
-		return errors.New("V1 only supports candle_close data mode")
+	if c.DataMode != DataModeCandleClose && c.DataMode != DataModeRealTime {
+		return fmt.Errorf("data mode must be %q or %q", DataModeCandleClose, DataModeRealTime)
 	}
 	if c.CTMAType == "" {
 		c.CTMAType = "SMA"
@@ -310,6 +315,13 @@ func (c *LiveConfig) Validate() error {
 }
 
 func (c *BacktestConfig) Validate() error {
+	c.DataMode = strings.TrimSpace(strings.ToLower(c.DataMode))
+	if c.DataMode == "" {
+		c.DataMode = DataModeCandleClose
+	}
+	if c.DataMode != DataModeCandleClose && c.DataMode != DataModeRealTime {
+		return fmt.Errorf("data mode must be %q or %q", DataModeCandleClose, DataModeRealTime)
+	}
 	c.EntrySensitivity = NormalizeSensitivity(c.EntrySensitivity)
 	c.ExitSensitivity = NormalizeSensitivity(c.ExitSensitivity)
 	if c.ExitSensitivity == "" {
@@ -667,7 +679,25 @@ type BacktestSummary struct {
 	AverageLoss      float64 `json:"averageLoss"`
 	LiquidatedTrades int     `json:"liquidatedTrades"`
 	TerminatedEarly  bool    `json:"terminatedEarly"`
+
+	// CalculationMode records which mode produced the run. Fidelity says whether
+	// that mode could be reproduced faithfully from the available data: a
+	// real-time run over closed OHLCV candles is explicitly reported as
+	// approximate instead of being presented as a real-time simulation.
+	CalculationMode string `json:"calculationMode"`
+	Fidelity        string `json:"fidelity"`
+	FidelityNote    string `json:"fidelityNote,omitempty"`
 }
+
+// Backtest fidelity values.
+const (
+	// BacktestFidelityExact means the run reproduced its calculation mode with
+	// the data available.
+	BacktestFidelityExact = "exact"
+	// BacktestFidelityApproximate means the mode needed data the backtester
+	// does not have (intrabar ticks) and was evaluated on closed candles.
+	BacktestFidelityApproximate = "approximate"
+)
 
 type Backtest struct {
 	ID               uuid.UUID        `json:"id"`

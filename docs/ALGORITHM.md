@@ -76,22 +76,35 @@ haHigh   = max(highRSI, max(haOpen, haClose))
 haLow    = min(lowRSI,  min(haOpen, haClose))
 ```
 
-`haOpen` depends on the bar index. Because Pine's `_open[smoothing]` is `na` throughout the RSI warm-up, the seed formula applies for the first `S` RSI-ready bars:
+`haOpen` depends on the **bar index**, exactly as in Pine: `na(_open[S])` is
+false as soon as `S` bars of history exist, whether or not the RSI is ready. The
+seed formula therefore applies for the first `S` bars of the series:
 
 ```
-first S RSI-ready bars (S = open smoothing):
+bars 0 … S-1 (S = open smoothing):
     haOpen = (openRSI + closeRSI) / 2
 
-subsequent bars:
+bars S onwards:
     haOpen = (prevHaOpen × S + prevHaClose) / (S + 1)
 ```
+
+> Version 1.3.0 counted RSI-ready bars here instead of bars. With the default
+> RSI 10 / smoothing 5 the switch happened on the same bar by coincidence, but on
+> a short warm-up or with `smoothing > rsi length` the seed formula stayed in
+> force for longer and shifted the whole open series. Fixed in 1.4.0.
 
 Colour:
 
 ```
-green if haClose > haOpen
-red   otherwise (including doji)
+green   if haClose > haOpen
+neutral if haClose == haOpen   (exact doji, reported as its own colour)
+red     if haClose < haOpen
 ```
+
+The source paints `C > O ? up : down`, so a doji is **bearish**. The strategy
+keeps that two-state reading: `neutral` is treated exactly like `red` for
+reversal and exit-reversal detection. The colour is derived only from the HARSI
+open/close pair; the CT Volume candle direction never contributes to it.
 
 **Oscillator value used for extreme detection** = `haClose`. The raw `closeRSI` is exposed separately for transparency.
 

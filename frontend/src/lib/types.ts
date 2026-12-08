@@ -123,7 +123,7 @@ export interface LiveConfig {
   openSmoothing: number
   ctMaLength: number
   ctMaType: 'SMA' | 'EMA'
-  dataMode: string
+  dataMode: CalculationMode
   upperBand: number
   upperExtreme: number
   lowerBand: number
@@ -134,13 +134,50 @@ export interface LiveConfig {
   updatedAt?: string
 }
 
+export type CalculationMode = 'candle_close' | 'realtime'
+export type CandleColor = 'green' | 'red' | 'neutral'
+
+export interface PriceComparison {
+  price: number
+  ema: number
+  emaReady: boolean
+  result: 'ABOVE' | 'BELOW' | 'EQUAL'
+  delta: number
+  deltaPct: number
+  symbol: string
+  timeframe: string
+  mode: CalculationMode
+  priceTime: string
+  version: string
+}
+
+export interface ProvisionalState {
+  candle: {
+    exchange: string
+    symbol: string
+    timeframe: string
+    openTime: string
+    closeTime: string
+    open: number
+    high: number
+    low: number
+    close: number
+    volume: number
+    closed: boolean
+  }
+  mode: CalculationMode
+  calculatedAt: string
+  version: string
+  price: number
+}
+
 export interface IndicatorSnapshot {
   ready: boolean
   harsiOpen: number
   harsiClose: number
   harsiRsi: number
   harsiRawRsi: number
-  harsiColor: 'green' | 'red'
+  harsiColor: CandleColor
   oscillator: number
   extremeZone: '' | 'POSITIVE' | 'NEGATIVE'
   ctVolume: number
@@ -197,6 +234,16 @@ export interface LiveSnapshot {
   /** Confirmed, closed candle used by strategy and indicator rules. */
   lastClosedCandle?: Candle
   openCandle?: Candle
+  /** Mode that produced `indicators`. */
+  calculationMode: CalculationMode
+  /** True when `indicators` were calculated from the still-forming candle. */
+  provisional: boolean
+  /** When the published indicator values were computed. */
+  calculatedAt: string
+  /** Authoritative price-versus-EMA comparison shared with the strategy. */
+  comparison?: PriceComparison
+  /** The forming candle used for the provisional calculation. */
+  provisionalState?: ProvisionalState
   indicators: IndicatorSnapshot
   state: SignalState
   direction?: Direction
@@ -327,9 +374,16 @@ export interface BacktestConfig {
   ctMaLength: number
   rsiLength: number
   openSmoothing: number
+  /** Calculation mode for the run; real-time runs are reported as approximate. */
+  dataMode?: CalculationMode
 }
 
 export interface BacktestSummary {
+  /** Mode that produced the run. */
+  calculationMode?: CalculationMode
+  /** `exact` when the mode could be reproduced from the available data. */
+  fidelity?: 'exact' | 'approximate'
+  fidelityNote?: string
   initialCapital: number
   finalCapital: number
   capitalMode?: CapitalMode

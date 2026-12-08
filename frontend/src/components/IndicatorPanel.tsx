@@ -1,6 +1,6 @@
 import { cn } from '@/lib/cn'
 import { fmtCompact, fmtNumber, fmtPrice } from '@/lib/format'
-import type { IndicatorSnapshot, LiveConfig } from '@/lib/types'
+import type { CandleColor, IndicatorSnapshot, LiveConfig, PriceComparison } from '@/lib/types'
 import { Badge, Card, CardHeader } from './ui'
 
 function zoneLabel(zone: string, sensitivity?: string) {
@@ -8,12 +8,26 @@ function zoneLabel(zone: string, sensitivity?: string) {
   if (zone === 'NEGATIVE') return sensitivity === 'high' ? 'Lower extreme (< −30)' : 'Lower band (−30…−20)'
   return 'Neutral'
 }
+function candleTone(color: CandleColor) {
+  if (color === 'green') return { text: 'text-bull', fill: 'fill-bull/70', label: 'green' }
+  if (color === 'red') return { text: 'text-bear', fill: 'fill-bear/70', label: 'red' }
+  return { text: 'text-slate-300', fill: 'fill-slate-400/60', label: 'neutral' }
+}
+
 export function IndicatorPanel({
   indicators,
   config,
+  comparison,
+  calculationMode,
+  provisional,
+  calculatedAt,
 }: {
   indicators?: IndicatorSnapshot
   config?: LiveConfig
+  comparison?: PriceComparison
+  calculationMode?: string
+  provisional?: boolean
+  calculatedAt?: string
 }) {
   if (!indicators) {
     return (
@@ -36,7 +50,8 @@ export function IndicatorPanel({
   const lowerExtreme = config?.lowerExtreme ?? -30
   const band = (value: number) => ((value + 50) / 100) * 100
 
-  const candleColor = indicators.harsiColor === 'green' ? 'text-bull' : 'text-bear'
+  const tone = candleTone(indicators.harsiColor)
+  const candleColor = tone.text
   const bodyTop = Math.min(indicators.harsiOpen, indicators.harsiClose)
   const bodyHeight = Math.max(Math.abs(indicators.harsiClose - indicators.harsiOpen), 0.8)
   const scaleMin = Math.min(indicators.harsiOpen, indicators.harsiClose, bodyTop) - 6
@@ -48,7 +63,9 @@ export function IndicatorPanel({
     <Card>
       <CardHeader
         title="Indicator state"
-        subtitle="HARSI zero-median oscillator · CT Volume candle"
+        subtitle={`HARSI zero-median oscillator · CT Volume candle · ${
+          provisional ? 'real-time, forming candle' : 'candle close'
+        }${calculationMode ? '' : ''}`}
         action={
           <Badge tone={indicators.extremeZone === 'POSITIVE' ? 'bear' : indicators.extremeZone === 'NEGATIVE' ? 'bull' : 'neutral'} dot>
             {zoneLabel(indicators.extremeZone, config?.entrySensitivity)}
@@ -100,11 +117,11 @@ export function IndicatorPanel({
                 width="20"
                 height={Math.max(2, (bodyHeight / range) * 70)}
                 rx="2"
-                className={cn(indicators.harsiColor === 'green' ? 'fill-bull/70' : 'fill-bear/70')}
+                className={cn(tone.fill)}
               />
             </svg>
             <span className={cn('text-[10px] font-semibold uppercase tracking-wide', candleColor)}>
-              HARSI {indicators.harsiColor}
+              HARSI {tone.label}
             </span>
           </div>
           <div className="space-y-2">
@@ -127,12 +144,28 @@ export function IndicatorPanel({
                 </span>
               </span>
             </div>
+            {comparison ? (
+              <div className="flex items-center justify-between text-sm">
+                <span className="text-slate-500">Comparison input</span>
+                <span className="font-mono tabular-nums text-slate-300">
+                  {fmtPrice(comparison.price)} · Δ {comparison.deltaPct >= 0 ? '+' : ''}
+                  {fmtNumber(comparison.deltaPct, 3)}%
+                </span>
+              </div>
+            ) : null}
           </div>
         </div>
 
         <div>
           <div className="mb-2 flex items-center justify-between">
-            <span className="text-[11px] font-semibold uppercase tracking-[0.09em] text-slate-500">CT volume</span>
+            <span className="text-[11px] font-semibold uppercase tracking-[0.09em] text-slate-500">
+              CT volume
+              {calculatedAt ? (
+                <span className="ml-2 font-mono text-[10px] normal-case tracking-normal text-slate-600">
+                  calc {new Date(calculatedAt).toLocaleTimeString()}
+                </span>
+              ) : null}
+            </span>
             <span className="font-mono text-xs text-slate-400">
               {fmtCompact(indicators.ctVolume)} / MA {fmtCompact(indicators.ctVolumeMa)}
             </span>

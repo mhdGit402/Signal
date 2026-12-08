@@ -8,8 +8,9 @@ import (
 )
 
 const (
-	ColorGreen = "green"
-	ColorRed   = "red"
+	ColorGreen   = "green"
+	ColorRed     = "red"
+	ColorNeutral = "neutral"
 )
 
 // RSI is Wilder's RSI with Pine Script's SMA seeding of the first average
@@ -170,11 +171,12 @@ type HARSI struct {
 	rsiLow   *RSI
 
 	smoothing int
-	// readyBars counts bars for which the RSI series is defined. Pine's
-	// `_open[i_smoothing]` is na throughout RSI warm-up, so the initial open
-	// formula stays in force for the first `smoothing` ready bars, not for the
-	// first `smoothing` raw bars.
-	readyBars int64
+	// bars counts every bar fed to Update, ready or not. Pine evaluates
+	// `na(_open[smoothing])` against the bar index, not against RSI readiness:
+	// `_open[1]` exists from the second bar onwards, and `_open[smoothing]`
+	// exists from bar `smoothing + 1` onwards. The seed formula therefore stays
+	// in force for the first `smoothing` bars of the series (see docs).
+	bars int64
 
 	prevCloseRSI float64
 	hasPrevClose bool
@@ -231,7 +233,7 @@ func (h *HARSI) Update(high, low, close float64) HARSIOutput {
 	haClose := (openRSI + zHigh + zLow + zClose) / 4
 
 	var haOpen float64
-	if h.readyBars < int64(h.smoothing) {
+	if h.bars < int64(h.smoothing) {
 		haOpen = (openRSI + zClose) / 2
 	} else {
 		haOpen = (h.prevOpen*float64(h.smoothing) + h.prevClose) / float64(h.smoothing+1)
@@ -240,16 +242,13 @@ func (h *HARSI) Update(high, low, close float64) HARSIOutput {
 	haHigh := math.Max(zHigh, math.Max(haOpen, haClose))
 	haLow := math.Min(zLow, math.Min(haOpen, haClose))
 
-	color := ColorRed
-	if haClose > haOpen {
-		color = ColorGreen
-	}
+	color := CandleDirection(haOpen, haClose)
 
 	h.prevCloseRSI = zClose
 	h.hasPrevClose = true
 	h.prevOpen = haOpen
 	h.prevClose = haClose
-	h.readyBars++
+	h.bars++
 
 	h.last = HARSIOutput{
 		Ready:      true,
@@ -315,10 +314,7 @@ func NewCTVolume(maLength int, maType string) *CTVolume {
 }
 
 func (c *CTVolume) Update(open, high, low, close, volume float64) CTVolumeOutput {
-	color := ColorRed
-	if close >= open {
-		color = ColorGreen
-	}
+	color := CandleDirectionCT(open, close)
 
 	var ma float64
 	var ready bool
@@ -406,4 +402,32 @@ func ExtremeZone(value float64, sensitivity string, upperBand, upperExtreme, low
 		return "NEGATIVE"
 	}
 	return ""
+}
+
+// CandleDirection classifies a HARSI candle. The source colours the body with
+// `C > O ? up : down`, so an exact doji is drawn with the bearish colour; we
+// additionally expose it as `neutral` so the UI can render it distinctly while
+// the strategy keeps the source's bearish (non-bullish) treatment.
+//
+// HARSI direction is derived only from HARSI open/close. It is never taken from
+// the CT Volume candle colour.
+func CandleDirection(open, close float64) string {
+	switch {
+	case close > open:
+		return ColorGreen
+	case close < open:
+		return ColorRed
+	default:
+		return ColorNeutral
+	}
+}
+
+// CandleDirectionCT classifies a CT Volume candle exactly as the source does:
+// `close >= open` is bullish, otherwise bearish. A doji counts as bullish here,
+// which is the opposite convention to HARSI — the two must never be shared.
+func CandleDirectionCT(open, close float64) string {
+	if close >= open {
+		return ColorGreen
+	}
+	return ColorRed
 }

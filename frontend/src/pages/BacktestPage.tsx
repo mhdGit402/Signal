@@ -719,7 +719,18 @@ export function BacktestPage() {
                       <Row label="Avg win / loss" value={`${fmtSigned(summary.averageWin ?? 0, 2)} / ${fmtSigned(summary.averageLoss ?? 0, 2)}`} />
                       <Row label="Liquidated" value={`${summary.liquidatedTrades ?? 0}`} tone={(summary.liquidatedTrades ?? 0) > 0 ? 'bear' : 'neutral'} />
                       {summary.terminatedEarly && <Row label="Terminated" value="capital exhausted" tone="warn" />}
+                      {summary.fidelity === 'approximate' && (
+                        <p className="pt-2 text-xs text-warn/90">
+                          {summary.fidelityNote ||
+                            'Approximate: this mode needs intrabar data that is not available for historical periods.'}
+                        </p>
+                      )}
                       <Row label="Indicators" value={`RSI ${selected.rsiLength} · smooth ${selected.openSmoothing} · CT ${selected.ctMaLength}`} />
+                      <Row
+                        label="Calculation mode"
+                        value={summary.calculationMode === 'realtime' ? 'Real-time' : 'Candle close'}
+                        tone={summary.fidelity === 'approximate' ? 'warn' : 'neutral'}
+                      />
                       <Row label="Completed" value={fmtDateTime(selected.completedAt)} />
                     </CardBody>
                   </Card>

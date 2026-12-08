@@ -678,7 +678,14 @@ export function LivePage() {
                 </CardBody>
               </Card>
 
-              <IndicatorPanel indicators={indicators} config={config ?? undefined} />
+              <IndicatorPanel
+                indicators={indicators}
+                config={config ?? undefined}
+                comparison={snapshot?.comparison}
+                calculationMode={snapshot?.calculationMode}
+                provisional={snapshot?.provisional}
+                calculatedAt={snapshot?.calculatedAt}
+              />
 
               <Card>
                 <CardHeader

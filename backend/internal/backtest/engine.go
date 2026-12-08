@@ -93,6 +93,23 @@ func (e *Engine) runJob(ctx context.Context, id uuid.UUID) {
 	}
 }
 
+// backtestCalculationMode resolves the calculation mode recorded with the run.
+// The mode travels in the immutable config snapshot so older runs keep the
+// meaning they were created with.
+func backtestCalculationMode(bt domain.Backtest) (mode, fidelity, note string) {
+	mode = domain.DataModeCandleClose
+	if raw, ok := bt.ConfigSnapshot["calculationMode"]; ok {
+		if v, ok := raw.(string); ok && v != "" {
+			mode = v
+		}
+	}
+	if mode != domain.DataModeRealTime {
+		return domain.DataModeCandleClose, domain.BacktestFidelityExact, ""
+	}
+	return domain.DataModeRealTime, domain.BacktestFidelityApproximate,
+		"Real-time mode backtested on closed candles: forming-candle recalculation needs tick data, which is not available for historical periods."
+}
+
 func (e *Engine) run(ctx context.Context, id uuid.UUID, log *slog.Logger) error {
 	bt, err := e.store.GetBacktest(ctx, id)
 	if err != nil {
@@ -185,6 +202,14 @@ func (e *Engine) run(ctx context.Context, id uuid.UUID, log *slog.Logger) error 
 	lastInRange := inRange[len(inRange)-1]
 	lastProgress := time.Now()
 
+	// Calculation mode. The backtester replays closed OHLCV candles only, so it
+	// can reproduce the candle-close mode exactly. Real-time mode is accepted,
+	// but it is then evaluated on closed candles as well: without tick data the
+	// forming candle cannot be reconstructed, and the run is labelled
+	// approximate in its summary instead of being presented as a real-time
+	// simulation.
+	calcMode, fidelity, fidelityNote := backtestCalculationMode(bt)
+
 	for i, c := range inRange {
 		prevCurrent := engine.Current()
 		snap = inds.Update(c)
@@ -231,6 +256,9 @@ func (e *Engine) run(ctx context.Context, id uuid.UUID, log *slog.Logger) error 
 	}
 
 	trades, summary := buildResults(rawTrades, bt)
+	summary.CalculationMode = calcMode
+	summary.Fidelity = fidelity
+	summary.FidelityNote = fidelityNote
 	if err := e.store.CompleteBacktest(ctx, id, summary, trades, len(inRange)); err != nil {
 		return fmt.Errorf("persist backtest results: %w", err)
 	}

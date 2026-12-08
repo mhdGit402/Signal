@@ -193,6 +193,7 @@ func (s *Server) createBacktest(c *gin.Context) {
 			"ctMaLength":       body.CTMALength,
 			"rsiLength":        body.RSILength,
 			"openSmoothing":    body.OpenSmoothing,
+			"calculationMode":  body.DataMode,
 		},
 	}
 	if err := s.store.CreateBacktest(c.Request.Context(), &bt); err != nil {

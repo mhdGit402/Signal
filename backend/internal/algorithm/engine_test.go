@@ -11,8 +11,12 @@ import (
 var testBase = time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
 
 func testCandle(index int, open, close float64) domain.Candle {
-	high := math.Max(open, close) + 1
-	low := math.Min(open, close) - 1
+	return testCandleWith(index, open, close, math.Max(open, close)+1, math.Min(open, close)-1)
+}
+
+// testCandleWith builds a candle with explicit high/low so tests can control the
+// HARSI wick inputs, which drive two of the three RSI series.
+func testCandleWith(index int, open, close, high, low float64) domain.Candle {
 	openTime := testBase.Add(time.Duration(index) * time.Minute)
 	return domain.Candle{
 		Exchange:  "binance",
@@ -108,8 +112,9 @@ func TestShortSignalFullLifecycle(t *testing.T) {
 		t.Fatalf("exit extreme time=%v want %v", sig.ExitExtremeTime, c2.OpenTime)
 	}
 
+	// The exit reversal candle for a SHORT must be green.
 	c3 := testCandle(3, 98, 97)
-	engine.Process(testInput(3, c3, -32, "red", "red", 101, 97))
+	engine.Process(testInput(3, c3, -32, "green", "red", 101, 97))
 	if engine.State() != domain.StateIdle || engine.Current() != nil {
 		t.Fatalf("trade should be complete, state=%s current=%v", engine.State(), engine.Current())
 	}
@@ -244,12 +249,16 @@ func TestEntryAndExitSensitivityAreIndependent(t *testing.T) {
 	if sig.ExitTime != nil {
 		t.Fatal("regular exit must wait for a reverted-colour candle")
 	}
-	// A red candle is the expected exit colour for a SHORT, so the next red
-	// closed candle completes the trade.
-	c3 := testCandle(3, 98, 97)
-	engine.Process(testInput(3, c3, -32, "red", "red", 101, 97))
-	if sig.ExitTime == nil || !sig.ExitTime.Equal(c3.OpenTime) {
-		t.Fatalf("regular exit time=%v want %v", sig.ExitTime, c3.OpenTime)
+	// The exit reversal candle for a SHORT must be green (opposite to the
+	// direction), so a further red candle must not complete the trade.
+	engine.Process(testInput(3, testCandle(3, 98, 97), -32, "red", "red", 101, 97))
+	if sig.ExitTime != nil {
+		t.Fatal("a same-colour candle must not complete the exit")
+	}
+	c4 := testCandle(4, 97, 96.5)
+	engine.Process(testInput(4, c4, -32, "green", "red", 101, 96.5))
+	if sig.ExitTime == nil || !sig.ExitTime.Equal(c4.OpenTime) {
+		t.Fatalf("regular exit time=%v want %v", sig.ExitTime, c4.OpenTime)
 	}
 	if sig.ExitReason != "EXIT_REVERSAL" {
 		t.Fatalf("exit reason=%q want EXIT_REVERSAL", sig.ExitReason)

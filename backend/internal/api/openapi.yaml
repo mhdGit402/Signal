@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Signal Platform API
-  version: 1.3.0
+  version: 1.4.0
   description: |
     REST and WebSocket API for the Signal algorithmic trading platform.
 
@@ -861,7 +861,12 @@ components:
           enum: [SMA, EMA]
         dataMode:
           type: string
-          enum: [candle_close]
+          enum: [candle_close, realtime]
+          description: |
+            Global calculation mode. `candle_close` (default) evaluates confirmed
+            candles only. `realtime` recalculates every indicator from the
+            forming candle plus the latest trade price on every tick, on top of
+            the confirmed baseline.
         upperBand:
           type: number
         upperExtreme:
@@ -1061,6 +1066,22 @@ components:
             $ref: "#/components/schemas/Signal"
         exitPending:
           type: object
+        calculationMode:
+          type: string
+          enum: [candle_close, realtime]
+          description: Mode that produced `indicators`.
+        provisional:
+          type: boolean
+          description: True when `indicators` were calculated from the forming candle.
+        calculatedAt:
+          type: string
+          format: date-time
+          description: When the published indicator values were computed.
+        comparison:
+          $ref: "#/components/schemas/PriceComparison"
+        provisionalState:
+          type: object
+          description: The forming candle used for the real-time calculation.
         indicators:
           type: object
         error:
@@ -1068,6 +1089,38 @@ components:
         updatedAt:
           type: string
           format: date-time
+    PriceComparison:
+      type: object
+      description: |
+        The authoritative price-versus-EMA(ctMaLength) comparison. The indicator
+        panel and the strategy read the same values; `version` changes whenever
+        either input changes.
+      properties:
+        price:
+          type: number
+        ema:
+          type: number
+        emaReady:
+          type: boolean
+        result:
+          type: string
+          enum: [ABOVE, BELOW, EQUAL]
+        delta:
+          type: number
+        deltaPct:
+          type: number
+        symbol:
+          type: string
+        timeframe:
+          type: string
+        mode:
+          type: string
+          enum: [candle_close, realtime]
+        priceTime:
+          type: string
+          format: date-time
+        version:
+          type: string
     MarketPriceSnapshot:
       type: object
       properties:

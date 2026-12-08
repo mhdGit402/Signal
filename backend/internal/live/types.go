@@ -50,30 +50,73 @@ type ExitPending struct {
 }
 
 type Snapshot struct {
-	Exchange         string                     `json:"exchange"`
-	Symbol           string                     `json:"symbol"`
-	Timeframe        string                     `json:"timeframe"`
-	Price            float64                    `json:"price"`
-	Change24hPct     float64                    `json:"change24hPct"`
-	High24h          float64                    `json:"high24h"`
-	Low24h           float64                    `json:"low24h"`
-	Volume24h        float64                    `json:"volume24h"`
-	MarketTime       time.Time                  `json:"marketTime"`
-	Market           domain.MarketPriceSnapshot `json:"market"`
-	MarketStale      bool                       `json:"marketStale"`
-	UpdateID         string                     `json:"updateId"`
-	LastClosedCandle *domain.Candle             `json:"lastClosedCandle,omitempty"`
-	OpenCandle       *domain.Candle             `json:"openCandle,omitempty"`
-	Indicators       IndicatorSnapshot          `json:"indicators"`
-	State            domain.SignalState         `json:"state"`
-	Direction        string                     `json:"direction,omitempty"`
-	Current          *domain.Signal             `json:"current,omitempty"`
-	Active           *domain.Signal             `json:"active,omitempty"`
-	RecentSignals    []domain.Signal            `json:"recentSignals"`
-	ExitPending      *ExitPending               `json:"exitPending,omitempty"`
-	ForwardOnly      *ForwardOnlyInfo           `json:"forwardOnly,omitempty"`
-	Error            string                     `json:"error,omitempty"`
-	UpdatedAt        time.Time                  `json:"updatedAt"`
+	Exchange     string                     `json:"exchange"`
+	Symbol       string                     `json:"symbol"`
+	Timeframe    string                     `json:"timeframe"`
+	Price        float64                    `json:"price"`
+	Change24hPct float64                    `json:"change24hPct"`
+	High24h      float64                    `json:"high24h"`
+	Low24h       float64                    `json:"low24h"`
+	Volume24h    float64                    `json:"volume24h"`
+	MarketTime   time.Time                  `json:"marketTime"`
+	Market       domain.MarketPriceSnapshot `json:"market"`
+	MarketStale  bool                       `json:"marketStale"`
+	UpdateID     string                     `json:"updateId"`
+	// CalculationMode is the global mode that produced Indicators:
+	// "candle_close" (confirmed candles only) or "realtime" (forming candle).
+	CalculationMode string `json:"calculationMode"`
+	// Provisional is true when Indicators and the price-dependent values were
+	// calculated from the still-forming candle (real-time mode).
+	Provisional bool `json:"provisional"`
+	// CalculatedAt is the instant the published indicator values were computed,
+	// so a client can tell a stale panel from a fresh one.
+	CalculatedAt time.Time `json:"calculatedAt"`
+	// Comparison exposes the price-versus-EMA(ctMaLength) comparison that the
+	// entry-confirmation rule uses, with the exact inputs and a shared version
+	// stamp, so a mismatch can be diagnosed without guessing.
+	Comparison *PriceComparison `json:"comparison,omitempty"`
+	// ProvisionalState is the raw forming-candle state in real-time mode.
+	ProvisionalState *ProvisionalState `json:"provisionalState,omitempty"`
+
+	LastClosedCandle *domain.Candle     `json:"lastClosedCandle,omitempty"`
+	OpenCandle       *domain.Candle     `json:"openCandle,omitempty"`
+	Indicators       IndicatorSnapshot  `json:"indicators"`
+	State            domain.SignalState `json:"state"`
+	Direction        string             `json:"direction,omitempty"`
+	Current          *domain.Signal     `json:"current,omitempty"`
+	Active           *domain.Signal     `json:"active,omitempty"`
+	RecentSignals    []domain.Signal    `json:"recentSignals"`
+	ExitPending      *ExitPending       `json:"exitPending,omitempty"`
+	ForwardOnly      *ForwardOnlyInfo   `json:"forwardOnly,omitempty"`
+	Error            string             `json:"error,omitempty"`
+	UpdatedAt        time.Time          `json:"updatedAt"`
+}
+
+// PriceComparison is the authoritative price-versus-EMA comparison. Both the
+// indicator panel and the strategy read these values; Version changes whenever
+// either input changes, so a client can drop a mixed frame.
+type PriceComparison struct {
+	Price     float64   `json:"price"`
+	EMA       float64   `json:"ema"`
+	EMAReady  bool      `json:"emaReady"`
+	Result    string    `json:"result"`
+	Delta     float64   `json:"delta"`
+	DeltaPct  float64   `json:"deltaPct"`
+	Symbol    string    `json:"symbol"`
+	Timeframe string    `json:"timeframe"`
+	Mode      string    `json:"mode"`
+	PriceTime time.Time `json:"priceTime"`
+	Version   string    `json:"version"`
+}
+
+// ProvisionalState describes the currently forming candle and the calculation
+// that produced the published real-time indicator values.
+type ProvisionalState struct {
+	Candle       domain.Candle `json:"candle"`
+	Mode         string        `json:"mode"`
+	CalculatedAt time.Time     `json:"calculatedAt"`
+	Version      string        `json:"version"`
+	Price        float64       `json:"price"`
 }
 
 type streamTask struct {

@@ -4,6 +4,75 @@ All notable changes to Signal are documented here. Versions follow a simple
 `MAJOR.MINOR.PATCH` scheme; this project is pre-1.0 semantically but uses the
 version as a deployment/contract marker.
 
+## 1.4.0 — Global calculation mode and indicator corrections
+
+A single application-wide setting now chooses how indicators are calculated.
+The existing candle-close behaviour is preserved exactly and remains the default;
+a new real-time mode recalculates everything from the forming candle.
+
+### Added
+
+- **Global calculation mode.** `dataMode` on the live configuration takes
+  `candle_close` (default) or `realtime`. It is persisted in the database, applied
+  to every stream and timeframe, and survives restarts. The setting is in
+  Settings → Strategy → Model evaluation.
+- **Real-time provisional state.** In real-time mode the engine keeps a separate
+  provisional state — the forming candle plus indicators recalculated from it —
+  beside the confirmed state. The provisional values are always derived from the
+  confirmed baseline (never from the previous provisional result), so repeated
+  recalculation is idempotent and a candle close promotes the values exactly
+  once.
+- **Snapshot contract.** `LiveSnapshot` now reports `calculationMode`,
+  `provisional`, `calculatedAt`, `provisionalState` and a `comparison` object
+  carrying the price, the EMA, the delta and a `version` stamp, so the panel can
+  never mix a stale value with a fresh price.
+- **Backtest mode and fidelity.** Backtests accept `dataMode`; the run's
+  summary reports `calculationMode`, `fidelity` (`exact`/`approximate`) and a
+  note. A real-time run over closed candles is reported as approximate instead
+  of being presented as a real-time simulation.
+
+### Fixed
+
+- **HARSI Open.** The open-smoothing seed was applied to the first `smoothing`
+  *RSI-ready* bars; the Pine source evaluates `na(_open[i_smoothing])` against
+  the **bar index**, so the seed applies to the first `smoothing` bars of the
+  series. With the default RSI 10 / smoothing 5 this only changed the very first
+  bars, but on short warm-ups the wrong formula stayed in force for longer and
+  shifted the whole open series.
+- **HARSI Open/Close verification.** A second implementation of the Pine source
+  (batch, written independently) now asserts every open/high/low/close value in
+  the test suite, across four parameter sets.
+- **HARSI colours.** The colour is derived from the HARSI open/close pair only,
+  through one shared helper; the CT Volume direction can no longer influence it.
+  An exact doji is reported as `neutral` (the source paints it bearish, and the
+  strategy still treats it as bearish).
+- **Price vs EMA(30).** The comparison is published as one object built from the
+  same snapshot the strategy consumes, using the latest market price. Previously
+  the panel rendered the EMA next to a `pricePosition` computed from the last
+  closed candle, so a live price move could not change it.
+- **Stale forming candle.** A delayed or out-of-order kline could replace the
+  forming candle and reintroduce older high/low values. The forming candle now
+  only accepts the same or a newer candle and keeps the widest range observed.
+- **Intrabar rules switched off silently.** When no kline arrived for twice the
+  timeframe the forming candle became `nil`, which silently disabled the
+  intrabar extreme-exit rule. The candle is now repaired against the clock and
+  seeded from the last known price, so intrabar evaluation keeps running.
+
+### Changed
+
+- Exit-reversal colour checks go through shared bullish/bearish helpers, so the
+  added `neutral` colour behaves exactly like the source's bearish candle and the
+  strategy keeps two states, not three.
+- API version `1.4.0`; OpenAPI updated with `dataMode`, `PriceComparison` and the
+  new snapshot fields.
+
+### Tests
+
+- New: independent HARSI reference implementation, open-seed semantics, colour
+  independence from CT Volume, neutral/doji strategy behaviour, provisional
+  recalculation idempotence, mode isolation, confirmed-state immutability and the
+  snapshot contract.
+
 ## 1.3.0 — Forward-only signal generation
 
 Startup no longer replays history through the strategy. Historical candles are

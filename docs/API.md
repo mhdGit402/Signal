@@ -76,6 +76,15 @@ curl -X PUT http://localhost:8080/api/v1/algorithm/config \
 
 `entrySensitivity` is `regular` (enter the 20…30 band) or `high` (cross beyond ±30). `exitSensitivity` is independent: `regular` waits for a reverted-colour closed candle, `extreme` closes on the first opposite-extreme touch and also checks the live price intrabar. Saving reloads the live stream manager; existing signals keep their original config snapshot.
 
+`dataMode` selects the global calculation mode (see [CALCULATION_MODES.md](CALCULATION_MODES.md)):
+
+| Value | Meaning |
+| --- | --- |
+| `candle_close` (default) | Indicators and conditions use confirmed, closed candles only. |
+| `realtime` | Indicators are recalculated from the forming candle plus the latest trade price on every tick, on top of the confirmed baseline. |
+
+The mode is persisted and applies to every stream and timeframe after a restart.
+
 ## Live status and snapshots
 
 ```bash

@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/signal-platform/backend/internal/domain"
+	"github.com/signal-platform/backend/internal/indicators"
 )
 
 type Input struct {
@@ -399,11 +400,12 @@ func (e *Engine) processWaitingExit(in Input) {
 		return
 	}
 
-	exitColor := "red"
+	// The reversal candle must be the opposite colour to the signal direction.
 	if sig.Direction == domain.Long {
-		exitColor = "green"
-	}
-	if in.HARSIColor != exitColor {
+		if !isBearish(in.HARSIColor) {
+			return
+		}
+	} else if !isBullish(in.HARSIColor) {
 		return
 	}
 
@@ -577,14 +579,23 @@ func (e *Engine) exitExtremeReached(sig *domain.Signal, curr float64) bool {
 	return curr >= e.cfg.UpperExtreme
 }
 
+// isBullish / isBearish apply the Pine source's candle classification to a
+// HARSI colour. The source paints `C > O ? up : down`, so a doji is bearish and
+// the platform's extra "neutral" colour must behave exactly like the bearish
+// one here — the strategy must not gain a third state.
+func isBullish(color string) bool { return color == indicators.ColorGreen }
+func isBearish(color string) bool {
+	return color == indicators.ColorRed || color == indicators.ColorNeutral
+}
+
 func (e *Engine) isReversal(sig *domain.Signal, color string) bool {
 	if e.prevColor == "" {
 		return false
 	}
 	if sig.Direction == domain.Short {
-		return color == "red" && e.prevColor == "green"
+		return isBearish(color) && isBullish(e.prevColor)
 	}
-	return color == "green" && e.prevColor == "red"
+	return isBullish(color) && isBearish(e.prevColor)
 }
 
 func (e *Engine) entryConfirmed(sig *domain.Signal, in Input) bool {

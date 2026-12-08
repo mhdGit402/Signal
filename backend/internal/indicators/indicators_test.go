@@ -138,7 +138,9 @@ func refHARSI(high, low, close []float64, length, smoothing int) []HARSIOutput {
 	var prevZ float64
 	var hasPrev bool
 	var prevOpen, prevClose float64
-	readyBars := 0
+	hasOpen := make([]bool, len(close))
+	opens := make([]float64, len(close))
+	closes := make([]float64, len(close))
 	for i := range close {
 		if math.IsNaN(rc[i]) || math.IsNaN(rh[i]) || math.IsNaN(rl[i]) {
 			out[i] = HARSIOutput{Ready: false, Color: ColorRed}
@@ -153,19 +155,16 @@ func refHARSI(high, low, close []float64, length, smoothing int) []HARSIOutput {
 		}
 		haClose := (openRSI + zh + zl + zc) / 4
 		var haOpen float64
-		// Pine's `_open[i_smoothing]` is na throughout the RSI warm-up, so the
-		// seed formula applies for the first `smoothing` RSI-ready bars.
-		if readyBars < smoothing {
+		// Pine evaluates `na(_open[i_smoothing])` against the bar index, so the
+		// seed formula applies for the first `smoothing` bars of the series.
+		if i < smoothing || !hasOpen[i-smoothing] {
 			haOpen = (openRSI + zc) / 2
 		} else {
 			haOpen = (prevOpen*float64(smoothing) + prevClose) / float64(smoothing+1)
 		}
 		haHigh := math.Max(zh, math.Max(haOpen, haClose))
 		haLow := math.Min(zl, math.Min(haOpen, haClose))
-		color := ColorRed
-		if haClose > haOpen {
-			color = ColorGreen
-		}
+		color := CandleDirection(haOpen, haClose)
 		out[i] = HARSIOutput{
 			Ready: true, Open: haOpen, High: haHigh, Low: haLow, Close: haClose,
 			RSI: zc, RawRSI: rc[i], Color: color, Oscillator: haClose,
@@ -174,7 +173,9 @@ func refHARSI(high, low, close []float64, length, smoothing int) []HARSIOutput {
 		hasPrev = true
 		prevOpen = haOpen
 		prevClose = haClose
-		readyBars++
+		hasOpen[i] = true
+		opens[i] = haOpen
+		closes[i] = haClose
 	}
 	return out
 }
@@ -236,8 +237,8 @@ func TestHARSIMonotonicSeriesConvergesToZeroMedian(t *testing.T) {
 	if !almostEqual(out.Close, 50) || !almostEqual(out.Open, 50) || !almostEqual(out.RSI, 50) {
 		t.Fatalf("increasing series should settle at zero-median 50, got open=%v close=%v rsi=%v", out.Open, out.Close, out.RSI)
 	}
-	if out.Color != ColorRed {
-		t.Fatalf("doji close==open should be red, got %s", out.Color)
+	if out.Color != ColorNeutral {
+		t.Fatalf("doji close==open should be neutral, got %s", out.Color)
 	}
 }
 
@@ -257,6 +258,10 @@ func TestHARSIColorMatchesBody(t *testing.T) {
 		case ColorRed:
 			if out.Close > out.Open {
 				t.Fatalf("red bar with close %v > open %v", out.Close, out.Open)
+			}
+		case ColorNeutral:
+			if out.Close != out.Open {
+				t.Fatalf("neutral bar with close %v != open %v", out.Close, out.Open)
 			}
 		default:
 			t.Fatalf("unexpected color %q", out.Color)

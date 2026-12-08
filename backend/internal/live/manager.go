@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -43,11 +44,21 @@ type streamRuntime struct {
 	lastCandle      *domain.Candle
 	openCandle      *domain.Candle
 	lastSnap        strategy.Snapshot
-	persisted       map[string]persistedSignal
-	lastStateSave   time.Time
-	lastEvalSave    time.Time
-	lastPublish     time.Time
-	pending         []domain.Candle
+
+	// Provisional state: the currently forming candle and the indicators
+	// recalculated from it on every tick, always from the confirmed baseline.
+	// It never feeds the confirmed indicators or the closed-candle strategy.
+	provSnap       strategy.Snapshot
+	provPrice      float64
+	provUpdatedAt  time.Time
+	provOpenTime   time.Time
+	provCalculated bool
+
+	persisted     map[string]persistedSignal
+	lastStateSave time.Time
+	lastEvalSave  time.Time
+	lastPublish   time.Time
+	pending       []domain.Candle
 
 	// Forward-only session state. A stream becomes ready only after its
 	// indicators are initialized and its signal-generation boundary is set;
@@ -376,8 +387,17 @@ func (m *Manager) updateOpenCandle(exchangeCode, symbol, timeframe string, candl
 	}
 	ss.mu.Lock()
 	if ss.engine != nil && ss.ready {
+		// Only accept a kline for the same candle or a newer one. An older kline
+		// (a delayed or out-of-order event) used to replace the forming candle
+		// and reintroduce stale high/low values, which then fed the provisional
+		// calculations and the intrabar exit rule.
 		if ss.openCandle == nil || !candle.OpenTime.Before(ss.openCandle.OpenTime) {
 			cc := candle
+			if ss.openCandle != nil && ss.openCandle.OpenTime.Equal(candle.OpenTime) {
+				// Same candle: keep the widest range we have observed.
+				cc.High = math.Max(cc.High, ss.openCandle.High)
+				cc.Low = math.Min(cc.Low, ss.openCandle.Low)
+			}
 			ss.openCandle = &cc
 		}
 	}
@@ -737,6 +757,12 @@ func (m *Manager) evaluateLocked(ctx context.Context, task streamTask, ss *strea
 	current := ss.engine.Current()
 	critical := false
 
+	// Real-time calculation mode: recalculate every indicator from the forming
+	// candle and the latest price, on top of the confirmed baseline. The result
+	// is published (and evaluated) below; the confirmed indicators and the
+	// closed-candle strategy state are never touched by it.
+	m.recalcProvisionalLocked(task, ss, price, now)
+
 	// Extreme exit sensitivity evaluates the provisional intrabar oscillator
 	// from the current open candle plus the latest market price. Confirmed
 	// indicator state is never mutated by this preview.
@@ -841,26 +867,64 @@ func (m *Manager) evaluateLocked(ctx context.Context, task streamTask, ss *strea
 		}
 	}
 
-	ind := buildIndicatorSnapshot(ss.lastSnap, cfg)
+	// In real-time mode the published indicator state is the provisional one, so
+	// the UI and the strategy consume exactly the same numbers.
+	calcMode := domain.DataModeCandleClose
+	published := ss.lastSnap
+	provisional := false
+	if realTimeMode(cfg) && ss.provCalculated && ss.provSnap.HARSI.Ready {
+		calcMode = domain.DataModeRealTime
+		published = ss.provSnap
+		provisional = true
+	}
+
+	ind := buildIndicatorSnapshot(published, cfg)
+	comparison := buildPriceComparison(task, price, ind, calcMode, marketRow.MarketTime, now)
+	var provState *ProvisionalState
+	if provisional && ss.provCalculated {
+		c := domain.Candle{}
+		if open := currentOpenCandle(ss, task.timeframe, now); open != nil {
+			c = *open
+			c.Close = ss.provPrice
+			if ss.provPrice > c.High {
+				c.High = ss.provPrice
+			}
+			if ss.provPrice < c.Low {
+				c.Low = ss.provPrice
+			}
+		}
+		provState = &ProvisionalState{
+			Candle:       c,
+			Mode:         domain.DataModeRealTime,
+			CalculatedAt: ss.provUpdatedAt,
+			Version:      comparison.Version,
+			Price:        ss.provPrice,
+		}
+	}
 	snap := Snapshot{
-		Exchange:      task.exchange,
-		Symbol:        task.symbol,
-		Timeframe:     task.timeframe,
-		Price:         price,
-		Change24hPct:  marketRow.Change24hPct,
-		High24h:       marketRow.High24h,
-		Low24h:        marketRow.Low24h,
-		Volume24h:     marketRow.Volume24h,
-		MarketTime:    marketRow.MarketTime,
-		Market:        marketRow,
-		MarketStale:   m.market.IsStale(marketRow),
-		UpdateID:      marketRow.UpdateID,
-		Indicators:    ind,
-		State:         ss.engine.State(),
-		RecentSignals: recent,
-		ExitPending:   exitPending,
-		ForwardOnly:   m.forwardOnlyInfo(ss),
-		UpdatedAt:     now,
+		Exchange:         task.exchange,
+		Symbol:           task.symbol,
+		Timeframe:        task.timeframe,
+		CalculationMode:  calcMode,
+		Provisional:      provisional,
+		CalculatedAt:     now,
+		Price:            price,
+		Change24hPct:     marketRow.Change24hPct,
+		High24h:          marketRow.High24h,
+		Low24h:           marketRow.Low24h,
+		Volume24h:        marketRow.Volume24h,
+		MarketTime:       marketRow.MarketTime,
+		Market:           marketRow,
+		MarketStale:      m.market.IsStale(marketRow),
+		UpdateID:         marketRow.UpdateID,
+		Indicators:       ind,
+		Comparison:       comparison,
+		ProvisionalState: provState,
+		State:            ss.engine.State(),
+		RecentSignals:    recent,
+		ExitPending:      exitPending,
+		ForwardOnly:      m.forwardOnlyInfo(ss),
+		UpdatedAt:        now,
 	}
 	if ss.lastCandle != nil {
 		c := *ss.lastCandle
@@ -900,18 +964,101 @@ func (m *Manager) evaluateLocked(ctx context.Context, task streamTask, ss *strea
 	}
 }
 
+// currentOpenCandle returns the candle that is forming right now.
+//
+// It used to give up after twice the timeframe without a fresh kline, which
+// silently switched the intrabar rules off on a quiet market. Instead the stored
+// candle is repaired against the clock: when the market has already moved on,
+// a synthetic candle for the current bucket is derived from the last known
+// price, so the provisional state always describes "now" and never a candle
+// that closed hours ago.
 func currentOpenCandle(ss *streamRuntime, timeframe string, now time.Time) *domain.Candle {
-	if ss.openCandle == nil {
-		return nil
-	}
 	duration, err := domain.TimeframeDuration(timeframe)
 	if err != nil {
 		return nil
 	}
-	if now.Sub(ss.openCandle.OpenTime) > 2*duration {
+	if ss.openCandle != nil && now.Sub(ss.openCandle.OpenTime) <= 2*duration {
+		return ss.openCandle
+	}
+	price := ss.provPrice
+	if price <= 0 && ss.openCandle != nil && ss.openCandle.Close > 0 {
+		price = ss.openCandle.Close
+	}
+	if price <= 0 && ss.lastCandle != nil && ss.lastCandle.Close > 0 {
+		price = ss.lastCandle.Close
+	}
+	if price <= 0 {
+		// Without a price there is nothing to repair the candle with; a candle
+		// this old must not be evaluated at all.
 		return nil
 	}
-	return ss.openCandle
+	bucket := now.UTC().Truncate(duration)
+	if ss.openCandle != nil && ss.openCandle.OpenTime.After(bucket) {
+		// The stored candle is newer than the clock: trust it.
+		return ss.openCandle
+	}
+	return &domain.Candle{
+		Exchange:  ss.snapshot.Exchange,
+		Symbol:    ss.snapshot.Symbol,
+		Timeframe: timeframe,
+		OpenTime:  bucket,
+		CloseTime: bucket.Add(duration),
+		Open:      price,
+		High:      price,
+		Low:       price,
+		Close:     price,
+	}
+}
+
+// recalcProvisionalLocked recalculates every indicator from the forming candle.
+//
+// The provisional state is always derived from the confirmed baseline plus the
+// current forming candle, never from the previous provisional result: applying a
+// tick on top of an earlier tick would compound the candle's own values. The
+// confirmed indicators are only cloned, never advanced.
+func (m *Manager) recalcProvisionalLocked(task streamTask, ss *streamRuntime, price float64, now time.Time) {
+	if ss.inds == nil || !ss.ready {
+		return
+	}
+	if price > 0 {
+		ss.provPrice = price
+	}
+	if ss.provPrice <= 0 {
+		return
+	}
+	open := currentOpenCandle(ss, task.timeframe, now)
+	if open == nil {
+		ss.provCalculated = false
+		ss.provSnap = strategy.Snapshot{}
+		return
+	}
+	cc := *open
+	// The live price is the authoritative last trade, so it drives the forming
+	// candle's close and extends its range when it trades outside it.
+	cc.Close = ss.provPrice
+	if ss.provPrice > cc.High {
+		cc.High = ss.provPrice
+	}
+	if ss.provPrice < cc.Low {
+		cc.Low = ss.provPrice
+	}
+	if cc.Open <= 0 {
+		cc.Open = ss.provPrice
+	}
+	// Volume only ever grows while the candle is forming.
+	if ss.lastCandle != nil && ss.lastCandle.OpenTime.Equal(cc.OpenTime) && cc.Volume < ss.lastCandle.Volume {
+		cc.Volume = ss.lastCandle.Volume
+	}
+
+	ss.provSnap = ss.inds.Preview(cc)
+	ss.provOpenTime = cc.OpenTime
+	ss.provUpdatedAt = now
+	ss.provCalculated = ss.provSnap.HARSI.Ready
+}
+
+// realTimeMode reports whether the configured calculation mode is real-time.
+func realTimeMode(cfg domain.LiveConfig) bool {
+	return cfg.DataMode == domain.DataModeRealTime
 }
 
 func (m *Manager) persistSignalsLocked(ctx context.Context, task streamTask, ss *streamRuntime, now time.Time) {
@@ -1219,6 +1366,36 @@ func cloneSignal(s *domain.Signal) *domain.Signal {
 }
 
 func floatPtr(v float64) *float64 { return &v }
+
+// buildPriceComparison assembles the single authoritative price-versus-EMA
+// comparison. The values come from the same snapshot the strategy consumes, so
+// the panel can never show a different comparison from the one that gated an
+// entry.
+func buildPriceComparison(task streamTask, price float64, ind IndicatorSnapshot, mode string, priceTime, now time.Time) *PriceComparison {
+	if ind.PriceEMA <= 0 && !ind.PriceEMAReady {
+		return nil
+	}
+	delta := price - ind.PriceEMA
+	deltaPct := 0.0
+	if ind.PriceEMA > 0 {
+		deltaPct = delta / ind.PriceEMA * 100
+	}
+	version := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%s|%.10f|%.10f|%s",
+		task.exchange, task.symbol, task.timeframe, price, ind.PriceEMA, mode)))
+	return &PriceComparison{
+		Price:     price,
+		EMA:       ind.PriceEMA,
+		EMAReady:  ind.PriceEMAReady,
+		Result:    ind.PricePosition,
+		Delta:     delta,
+		DeltaPct:  deltaPct,
+		Symbol:    task.symbol,
+		Timeframe: task.timeframe,
+		Mode:      mode,
+		PriceTime: priceTime,
+		Version:   hex.EncodeToString(version[:6]),
+	}
+}
 
 func buildIndicatorSnapshot(s strategy.Snapshot, cfg domain.LiveConfig) IndicatorSnapshot {
 	h := s.HARSI

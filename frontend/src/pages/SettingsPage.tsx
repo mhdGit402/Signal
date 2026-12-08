@@ -14,7 +14,7 @@ import {
 import { api } from '@/lib/api'
 import { cn } from '@/lib/cn'
 import { fmtDateTime, fmtNumber, titleCase } from '@/lib/format'
-import type { EngineSession, Exchange, LiveConfig, LiveStatus, Timeframe } from '@/lib/types'
+import type { CalculationMode, EngineSession, Exchange, LiveConfig, LiveStatus, Timeframe } from '@/lib/types'
 import {
   Badge,
   Button,
@@ -42,7 +42,7 @@ interface LiveForm {
   openSmoothing: string
   ctMaLength: string
   ctMaType: 'SMA' | 'EMA'
-  dataMode: string
+  dataMode: CalculationMode
   upperBand: string
   upperExtreme: string
   lowerBand: string
@@ -63,7 +63,7 @@ function toForm(config: LiveConfig): LiveForm {
     openSmoothing: String(config.openSmoothing ?? 5),
     ctMaLength: String(config.ctMaLength ?? 30),
     ctMaType: config.ctMaType === 'EMA' ? 'EMA' : 'SMA',
-    dataMode: config.dataMode || 'candle_close',
+    dataMode: config.dataMode === 'realtime' ? 'realtime' : 'candle_close',
     upperBand: String(config.upperBand ?? 20),
     upperExtreme: String(config.upperExtreme ?? 30),
     lowerBand: String(config.lowerBand ?? -20),
@@ -352,8 +352,12 @@ export function SettingsPage() {
               </div>
               <div className="grid gap-3 sm:grid-cols-2">
                 <Field label="Model evaluation">
-                  <Select value={form.dataMode} onChange={(event) => update('dataMode', event.target.value)}>
-                    <option value="candle_close">Closed candle</option>
+                  <Select
+                    value={form.dataMode}
+                    onChange={(event) => update('dataMode', event.target.value as CalculationMode)}
+                  >
+                    <option value="candle_close">Candle Close — confirmed candles only</option>
+                    <option value="realtime">Real-Time — recalculate on every tick</option>
                   </Select>
                 </Field>
               </div>
