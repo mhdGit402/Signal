@@ -198,6 +198,8 @@ Live and backtest configurations are intentionally **separate**:
 | Time display | device local | Local/UTC toggle is display-only; storage and transport stay UTC |
 
 Exchange endpoints can be overridden with `BINANCE_BASE_URL`, `BYBIT_BASE_URL`, `OKX_BASE_URL`.
+If `api.binance.com` is blocked on your network, set `BINANCE_BASE_URL=https://data-api.binance.vision`
+(the backend also falls back to that mirror automatically).
 
 ---
 
