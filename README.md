@@ -7,8 +7,6 @@ A self-hosted, deterministic signal platform that ports two TradingView studies 
 
 The engine runs live across **Binance, Bybit and OKX** on `1m`, `5m` and `15m`, maintains a resilient exchange WebSocket per pair with REST recovery, and evaluates every closed candle as it arrives. A single authoritative latest-price row per exchange+symbol feeds every panel and the real-time exit evaluator, while confirmed candle data stays separate from the continuous price. It can also replay any historical window candle-by-candle with fees, leverage, compound or independent capital and a persisted equity curve.
 
-> Signal is an analysis tool. It never places orders and is not financial advice.
-
 **Current version: 1.2.0** — see [`docs/CHANGELOG.md`](docs/CHANGELOG.md) for the zero-day update (real-time sync, entry/exit sensitivity, capital modes, responsive UI).
 
 ---
