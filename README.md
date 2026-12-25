@@ -1,6 +1,6 @@
 # Signal
 
-**A self-hosted crypto signal engine and backtesting workbench — clear rules, full history, no black box.**
+**A self-hosted crypto signal engine and backtesting workbench**
 
 Signal watches public market data from **Binance, Bybit and OKX** and combines two well-known TradingView studies — a **Heikin-Ashi RSI oscillator** for spotting extremes and reversals, and **CT Volume candles** for confirming entries — into simple, rule-based signals on `1m`, `5m` and `15m` charts. It also lets you replay any historical window candle by candle to see how the same rules would have performed, with fees, leverage and your choice of capital model.
 
