@@ -6,8 +6,6 @@ Signal watches public market data from **Binance, Bybit and OKX** and combines t
 
 Everything runs on your own machine. No accounts, no exchange API keys, no orders — just transparent logic, a live dashboard and an audit trail for every signal and trade.
 
-> **Signal is a research and analysis tool. It never places orders and is not financial advice.**
-
 **Current version: 1.5.3** — see [`docs/CHANGELOG.md`](docs/CHANGELOG.md) for what changed since 1.2.0 (forward-only signal generation, a real-time calculation mode, extreme exits, parallel setups and simulated real-time backtests).
 
 ---
@@ -299,6 +297,8 @@ See [`docs/API.md`](docs/API.md) for request/response examples.
 - Exchange outages postpone evaluation; candles are never interpolated. WebSocket clients reconnect with backoff and the engine recovers gaps over REST.
 - Data is public market OHLCV from each exchange. Rate limits are respected with paging and polling intervals.
 - Real-time backtests are simulated as intrabar paths and reported with `fidelity: simulated`.
+
+> **Signal is a research and analysis tool.**
 
 ## License
 
