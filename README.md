@@ -12,7 +12,7 @@ Everything runs on your own machine. No accounts, no exchange API keys, no order
 
 ## Who is it for?
 
-- **Traders** who want to test a repeatable rule set instead of trusting a black box.
+- **Traders** who want to test a repeatable rule set.
 - **Developers and researchers** who want a self-hosted, inspectable pipeline built with Go, PostgreSQL and React.
 - **Learners** who want to see exactly how indicator extremes, reversals and candle confirmations fit together.
 
